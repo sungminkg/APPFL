@@ -1,9 +1,11 @@
 from .base_trainer import BaseTrainer
 from .vanilla_trainer import VanillaTrainer
+from .fedluar_trainer import FedLUARTrainer
 from .fedprox_trainer import FedProxTrainer
 from .iiadmm_trainer import IIADMMTrainer
 from .iceadmm_trainer import ICEADMMTrainer
 from .llm_dummy_trainer import LLMDummyTrainer
+from .scaffold_trainer import SCAFFOLDTrainer
 
 try:
     from .monai_trainer import MonaiTrainer
@@ -28,6 +30,7 @@ except:  # noqa: E722
 __all__ = [
     "BaseTrainer",
     "VanillaTrainer",
+    "FedLUARTrainer",
     "FedProxTrainer",
     "IIADMMTrainer",
     "ICEADMMTrainer",
@@ -36,4 +39,5 @@ __all__ = [
     "LLMDummyTrainer",
     "DIMATTrainer",
     "SklearnTrainer",
+    "SCAFFOLDTrainer",
 ]

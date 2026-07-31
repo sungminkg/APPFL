@@ -233,3 +233,6 @@ src/appfl/run_serial_pca.py
 outputs_*
 test_polaris/test_script.sh
 .idea
+
+# Crash core dumps (torch/CUDA can dump multi-GB files)
+core.*

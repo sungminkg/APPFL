@@ -10,6 +10,8 @@ from .fedqueue_aggregator import FedQueueAggregator
 from .fedcompass_aggregator import FedCompassAggregator
 from .iiadmm_aggregator import IIADMMAggregator
 from .iceadmm_aggregator import ICEADMMAggregator
+from .fedluar_aggregator import FedLUARAggregator
+from .scaffold_aggregator import SCAFFOLDAggregator
 
 try:
     from .fedsb_aggregator import FedSBAggregator
@@ -36,4 +38,6 @@ __all__ = [
     "ICEADMMAggregator",
     "FedSBAggregator",
     "DIMATaggregator",
+    "FedLUARAggregator",
+    "SCAFFOLDAggregator",
 ]
