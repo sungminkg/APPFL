@@ -1,0 +1,73 @@
+{
+  "easiest_experiment": {
+    "dataset": "FEMNIST",
+    "dataset_classes": 62,
+    "dataset_partition_source": "Dirichlet",
+    "model": "CNN",
+    "num_clients": 128,
+    "num_rounds": 200,
+    "client_population": 128,
+    "clients_per_round": 32,
+    "participation_fraction": 0.25,
+    "local_epochs": null,
+    "steps_per_epoch": null,
+    "local_steps": 20,
+    "derived_local_steps": null,
+    "batch_size": 20,
+    "learning_rate": 0.01,
+    "lr_schedule": "step_decay at epochs 100, 150",
+    "optimizer": "SGD",
+    "momentum": 0.9,
+    "weight_decay": 0.0001,
+    "partition": "Dirichlet alpha=0.1",
+    "metric": "test_accuracy",
+    "metric_spec": {
+      "id": "test_accuracy",
+      "family": "accuracy",
+      "direction": "higher_better",
+      "unit": "percentage"
+    },
+    "metric_spec_id": "test_accuracy",
+    "primary_metric": "test_accuracy",
+    "metric_direction": "higher_better",
+    "metric_unit": "percentage",
+    "accuracy_unit": "percentage",
+    "source_accuracy_unit": "percentage",
+    "source_target_value": null,
+    "target_value": null,
+    "target_metric": null,
+    "claimed_value": "73.17"
+  },
+  "sweep": {
+    "primary_variable": "delta",
+    "settings": [
+      {
+        "delta": 0
+      },
+      {
+        "delta": 2
+      }
+    ],
+    "min_settings": 2,
+    "baseline_setting": {
+      "delta": 0
+    }
+  },
+  "paper_numbers": {
+    "FEMNIST_CNN_delta2": {
+      "proposed_value": 73.17,
+      "baseline_value": 71.01,
+      "condition": {
+        "delta": 2,
+        "dataset": "FEMNIST",
+        "model": "CNN",
+        "dirichlet_alpha": 0.1
+      },
+      "source": "Table 2"
+    }
+  },
+  "baseline_method": "FedAvg",
+  "seed": 42,
+  "degenerate_setting": "delta=0 reduces FedLUAR to FedAvg",
+  "paper_deviations_notes": "The paper uses TensorFlow 2.15.0 with MPI. All experiments are performed at least 3 times and average accuracies are reported. The local training uses mini-batch SGD with momentum 0.9. The concentration coefficient alpha for Dirichlet non-IID partitioning is 0.1 for FEMNIST."
+}

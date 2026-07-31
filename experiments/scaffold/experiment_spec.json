@@ -1,0 +1,100 @@
+{
+  "easiest_experiment": {
+    "dataset": "EMNIST",
+    "dataset_classes": 62,
+    "dataset_partition_source": "Cohen et al., 2017",
+    "model": "logistic_regression",
+    "num_clients": 100,
+    "client_population": 100,
+    "clients_per_round": 20,
+    "participation_fraction": 0.2,
+    "num_rounds": 1000,
+    "local_epochs": 1,
+    "steps_per_epoch": 5,
+    "derived_local_steps": 5,
+    "batch_size": null,
+    "learning_rate": null,
+    "lr_schedule": null,
+    "optimizer": "SGD",
+    "momentum": null,
+    "weight_decay": null,
+    "partition": "sorted_by_label_0pct_similarity",
+    "metric": "rounds_to_target_accuracy",
+    "metric_spec": {
+      "id": "rounds_to_target_accuracy",
+      "family": "rounds_to_target",
+      "direction": "lower_better",
+      "unit": "rounds",
+      "sweep_axes": [],
+      "condition_fields": [],
+      "required_evidence": [
+        "per_round.target_metric|per_round.test_accuracy|rounds.test_accuracy",
+        "target_value"
+      ]
+    },
+    "metric_spec_id": "rounds_to_target_accuracy",
+    "primary_metric": "rounds_to_target_accuracy",
+    "metric_direction": "lower_better",
+    "metric_unit": "rounds",
+    "accuracy_unit": "percentage",
+    "source_accuracy_unit": "fraction",
+    "source_target_value": 0.5,
+    "target_value": 50.0,
+    "target_metric": "test_accuracy",
+    "claimed_value": "77"
+  },
+  "sweep": {
+    "primary_variable": "local_epochs",
+    "settings": [
+      1,
+      5,
+      10,
+      20
+    ],
+    "min_settings": 4,
+    "baseline_setting": 1
+  },
+  "paper_numbers": {
+    "local_epochs_1": {
+      "proposed_value": 77,
+      "baseline_value": 258,
+      "condition": {
+        "local_epochs": 1,
+        "similarity": "0%"
+      },
+      "source": "Table 3"
+    },
+    "local_epochs_5": {
+      "proposed_value": 152,
+      "baseline_value": 428,
+      "condition": {
+        "local_epochs": 5,
+        "similarity": "0%"
+      },
+      "source": "Table 3"
+    },
+    "local_epochs_10": {
+      "proposed_value": 286,
+      "baseline_value": 711,
+      "condition": {
+        "local_epochs": 10,
+        "similarity": "0%"
+      },
+      "source": "Table 3"
+    },
+    "local_epochs_20": {
+      "proposed_value": 266,
+      "baseline_value": null,
+      "baseline_not_reached": true,
+      "condition": {
+        "local_epochs": 20,
+        "similarity": "0%"
+      },
+      "source": "Table 3"
+    }
+  },
+  "baseline_method": "FedAvg",
+  "seed": 42,
+  "degenerate_setting": "When control variates c_i are set to 0, SCAFFOLD reduces to FedAvg.",
+  "paper_deviations_notes": "Paper uses batch_size = 0.2 of local data (fraction), not a fixed integer. The local step-size eta_l is tuned individually per algorithm. Global step-size eta_g = 1 for all algorithms. SCAFFOLD uses Option II (no extra gradient computations). Similarity 0% means data is sorted by label across clients (maximally heterogeneous partition)."
+}
