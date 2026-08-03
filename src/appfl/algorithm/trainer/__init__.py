@@ -36,8 +36,8 @@ __all__ = [
     "MonaiTrainer",
     "FedSBTrainer",
     "LLMDummyTrainer",
-    "FedLUARTrainer",
     "DIMATTrainer",
     "SklearnTrainer",
+    "FedLUARTrainer",
     "SCAFFOLDTrainer",
 ]

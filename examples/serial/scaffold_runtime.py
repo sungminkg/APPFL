@@ -5,8 +5,12 @@ This runtime handles partial client participation by sampling `clients_per_round
 clients per round uniformly without replacement from the total population of N clients.
 SyncScheduler.num_clients is set to `clients_per_round` (the active count) so that
 aggregation triggers after receiving exactly that many submissions each round.
-The total_clients=N is passed to the aggregator config for correct (|S|/N) scaling
-of the control variate update.
+
+The server aggregator's get_parameters() returns a (params, metadata) tuple containing
+the global model and the server control variate c. This metadata is forwarded to each
+active client's load_parameters() so clients can apply SCAFFOLD drift correction.
+The aggregator config receives total num_clients N for the (|S|/N) scaling factor
+in the server control variate update.
 """
 
 import random
@@ -35,10 +39,13 @@ def run_scaffold(
     # Set num_clients to clients_per_round so SyncScheduler triggers correctly
     server_agent_config.server_configs.num_clients = clients_per_round
 
-    # Pass total_clients=N to aggregator config for (|S|/N) scaling
-    if not hasattr(server_agent_config.server_configs, "aggregator_kwargs"):
-        server_agent_config.server_configs.aggregator_kwargs = OmegaConf.create({})
-    server_agent_config.server_configs.aggregator_kwargs.total_clients = num_clients
+    # Pass total num_clients N to aggregator config for (|S|/N) scaling
+    if not OmegaConf.is_missing(server_agent_config, "server_configs.aggregator_kwargs"):
+        server_agent_config.server_configs.aggregator_kwargs.num_clients_total = num_clients
+    else:
+        server_agent_config.server_configs.aggregator_kwargs = OmegaConf.create(
+            {"num_clients_total": num_clients}
+        )
 
     server_agent = ServerAgent(server_agent_config=server_agent_config)
 
@@ -65,6 +72,7 @@ def run_scaffold(
         client_agent.load_config(client_config_from_server)
 
     # Load initial global model and server control variate from the server
+    # get_parameters returns (params_dict, metadata_dict) for SCAFFOLD
     init_global_model = server_agent.get_parameters(serial_run=True)
     for client_agent in client_agents:
         client_agent.load_parameters(init_global_model)
@@ -84,16 +92,24 @@ def run_scaffold(
         active_indices = random.sample(all_client_indices, clients_per_round)
         active_clients = [client_agents[i] for i in active_indices]
 
+        # Get global model + server control variate metadata from server
+        global_params_and_meta = server_agent.get_parameters(serial_run=True)
+
+        # Distribute to active clients (tuple with server_control_variate)
+        for client_agent in active_clients:
+            client_agent.load_parameters(global_params_and_meta)
+
         new_global_models = []
         for client_agent in active_clients:
             # Client local training
             client_agent.train()
             local_model = client_agent.get_parameters()
+            # SCAFFOLD trainer returns (delta_dict, val_results) or just delta_dict
             if isinstance(local_model, tuple):
                 local_model, metadata = local_model[0], local_model[1]
             else:
                 metadata = {}
-            # "Send" local model (delta) to server with control variate delta as metadata
+            # "Send" local deltas (delta_y_i + __scaffold_dc__ delta_c_i) to server
             new_global_model_future = server_agent.global_update(
                 client_id=client_agent.get_id(),
                 local_model=local_model,
@@ -102,11 +118,11 @@ def run_scaffold(
             )
             new_global_models.append(new_global_model_future)
 
-        # Distribute the new global model (with server control variate) to ALL clients
-        # so that all clients have updated parameters for next round
-        global_result = new_global_models[0].result()
+        # After aggregation, distribute the updated global model + control variate
+        # to ALL clients so all have updated parameters for next round
+        updated_global = server_agent.get_parameters(serial_run=True)
         for client_agent in client_agents:
-            client_agent.load_parameters(global_result)
+            client_agent.load_parameters(updated_global)
 
 
 if __name__ == "__main__":

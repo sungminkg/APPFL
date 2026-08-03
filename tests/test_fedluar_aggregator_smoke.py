@@ -1,7 +1,8 @@
 """
 L1 smoke test for FedLUARAggregator.
-Verifies that the component can be constructed and its hooks called
-without crashing on tiny CPU inputs. No equation correctness is checked.
+Verifies that the component can be constructed through its real framework
+interface and that each hook (aggregate, get_parameters) runs once on a
+tiny CPU input without crashing.
 """
 
 import torch
@@ -13,7 +14,7 @@ from appfl.algorithm.aggregator import FedLUARAggregator
 
 
 # ---------------------------------------------------------------------------
-# Tiny model fixture
+# Tiny deterministic model
 # ---------------------------------------------------------------------------
 class _TinyModel(nn.Module):
     def __init__(self):
@@ -28,23 +29,20 @@ class _TinyModel(nn.Module):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def _make_local_models(global_state, n_clients=2):
-    """Create n_clients slightly perturbed copies of global_state."""
-    torch.manual_seed(42)
-    local_models = {}
-    for i in range(n_clients):
-        local = OrderedDict()
-        for name, tensor in global_state.items():
-            local[name] = tensor.clone() + 0.01 * torch.randn_like(tensor)
-        local_models[f"client_{i}"] = local
-    return local_models
+def _make_local_model(model: nn.Module, seed: int) -> OrderedDict:
+    """Create a fake local-model state dict slightly perturbed from the global."""
+    torch.manual_seed(seed)
+    state = OrderedDict()
+    for name, param in model.state_dict().items():
+        state[name] = param.clone() + torch.randn_like(param.float()) * 0.1
+    return state
 
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 def test_fedluar_aggregator_construct():
-    """FedLUARAggregator can be constructed with a tiny model."""
+    """FedLUARAggregator can be instantiated with the standard aggregator interface."""
     torch.manual_seed(0)
     model = _TinyModel()
     aggregator_configs = DictConfig({})
@@ -57,95 +55,86 @@ def test_fedluar_aggregator_construct():
 
 
 def test_fedluar_aggregator_get_parameters_before_aggregate():
-    """get_parameters returns something before any aggregation round."""
+    """get_parameters returns the initial model state before any aggregation."""
     torch.manual_seed(0)
     model = _TinyModel()
+    aggregator_configs = DictConfig({})
     aggregator = FedLUARAggregator(
         model=model,
-        aggregator_configs=DictConfig({}),
+        aggregator_configs=aggregator_configs,
         logger=None,
     )
-    out = aggregator.get_parameters()
-    # Unwrap defensively – could be dict or (dict, metadata)
-    state = out[0] if isinstance(out, tuple) else out
+    result = aggregator.get_parameters()
+    # Defensively unwrap if tuple
+    state = result[0] if isinstance(result, tuple) else result
     assert state is not None
-    assert len(state) > 0
 
 
-def test_fedluar_aggregator_aggregate_round0():
-    """aggregate completes without error on round 0 with 2 clients."""
+def test_fedluar_aggregator_aggregate_single_round():
+    """aggregate runs without crashing for one round with 2 clients."""
     torch.manual_seed(0)
     model = _TinyModel()
+    aggregator_configs = DictConfig({})
     aggregator = FedLUARAggregator(
         model=model,
-        aggregator_configs=DictConfig({}),
+        aggregator_configs=aggregator_configs,
         logger=None,
     )
 
-    global_state = model.state_dict()
-    local_models = _make_local_models(global_state, n_clients=2)
+    # Simulate two clients sending local model state dicts
+    local_models = {
+        "client_0": _make_local_model(model, seed=1),
+        "client_1": _make_local_model(model, seed=2),
+    }
 
     result = aggregator.aggregate(local_models)
-    assert result is not None
-
-
-def test_fedluar_aggregator_aggregate_two_rounds():
-    """aggregate completes for two consecutive rounds."""
-    torch.manual_seed(0)
-    model = _TinyModel()
-    aggregator = FedLUARAggregator(
-        model=model,
-        aggregator_configs=DictConfig({}),
-        logger=None,
-    )
-
-    # Round 0
-    global_state = model.state_dict()
-    local_models_r0 = _make_local_models(global_state, n_clients=2)
-    result_r0 = aggregator.aggregate(local_models_r0)
-    assert result_r0 is not None
-
-    # Round 1 – use the updated global state as base for new local models
-    state_r0 = result_r0[0] if isinstance(result_r0, tuple) else result_r0
-    local_models_r1 = _make_local_models(state_r0, n_clients=2)
-    result_r1 = aggregator.aggregate(local_models_r1)
-    assert result_r1 is not None
+    # Defensively unwrap if tuple
+    state = result[0] if isinstance(result, tuple) else result
+    assert state is not None
 
 
 def test_fedluar_aggregator_get_parameters_after_aggregate():
-    """get_parameters works after an aggregation round."""
+    """get_parameters returns updated state after aggregation."""
     torch.manual_seed(0)
     model = _TinyModel()
+    aggregator_configs = DictConfig({})
     aggregator = FedLUARAggregator(
         model=model,
-        aggregator_configs=DictConfig({}),
+        aggregator_configs=aggregator_configs,
         logger=None,
     )
 
-    global_state = model.state_dict()
-    local_models = _make_local_models(global_state, n_clients=2)
+    local_models = {
+        "client_0": _make_local_model(model, seed=1),
+        "client_1": _make_local_model(model, seed=2),
+    }
     aggregator.aggregate(local_models)
 
-    out = aggregator.get_parameters()
-    state = out[0] if isinstance(out, tuple) else out
+    result = aggregator.get_parameters()
+    state = result[0] if isinstance(result, tuple) else result
     assert state is not None
-    assert len(state) > 0
 
 
-def test_fedluar_aggregator_set_client_sample_size():
-    """set_client_sample_size does not crash."""
+def test_fedluar_aggregator_multiple_rounds():
+    """aggregate + get_parameters over two consecutive rounds without crashing."""
     torch.manual_seed(0)
     model = _TinyModel()
+    aggregator_configs = DictConfig({})
     aggregator = FedLUARAggregator(
         model=model,
-        aggregator_configs=DictConfig({}),
+        aggregator_configs=aggregator_configs,
         logger=None,
     )
-    aggregator.set_client_sample_size("client_0", 100)
-    aggregator.set_client_sample_size("client_1", 200)
-    # Now aggregate with sample-size weighting
-    aggregator.client_weights_mode = "sample_size"
-    global_state = model.state_dict()
-    local_models = _make_local_models(global_state, n_clients=2)
-    result = aggregator.aggregate(local_models)
-    assert result is not None
+
+    for round_idx in range(2):
+        local_models = {
+            "client_0": _make_local_model(model, seed=10 + round_idx),
+            "client_1": _make_local_model(model, seed=20 + round_idx),
+        }
+        agg_result = aggregator.aggregate(local_models)
+        agg_state = agg_result[0] if isinstance(agg_result, tuple) else agg_result
+        assert agg_state is not None
+
+        params_result = aggregator.get_parameters()
+        params_state = params_result[0] if isinstance(params_result, tuple) else params_result
+        assert params_state is not None

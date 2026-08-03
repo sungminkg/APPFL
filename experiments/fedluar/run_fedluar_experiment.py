@@ -1,223 +1,84 @@
 #!/usr/bin/env python
 """
-Experiment driver for FedLUAR vs FedAvg on FEMNIST with Dirichlet partitioning.
+Experiment driver for FedLUAR — Layer-wise Update Aggregation with Recycling.
 
-This script directly orchestrates federated learning without relying on the
-APPFL agent/config YAML infrastructure. It manually creates the model, dataset,
-trainer, aggregator, and runs the FL loop — producing result JSON files.
+Exercises Phase-3 components:
+  - FedLUARAggregator  (appfl.algorithm.aggregator.FedLUARAggregator)
+  - FedLUARTrainer     (appfl.algorithm.trainer.FedLUARTrainer)
+
+Dataset: CIFAR-10, ResNet20, Dirichlet(0.1), 128 clients, 32/round, 200 rounds.
+Sweep variable: delta (number of recycled layers): 0, 4, 8, 12, 16.
 """
 
 import argparse
+import copy
 import json
-import math
 import os
-import sys
 import random
+import sys
 import tempfile
 import time
-import copy
+
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Dataset as TorchDataset
-from collections import OrderedDict
+import torch.nn.functional as F
+import torchvision
+import torchvision.transforms as transforms
+
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
-parser = argparse.ArgumentParser(description="FedLUAR experiment driver")
-parser.add_argument("--device", type=str, default="cpu")
-parser.add_argument("--data-root", type=str, default="datasets")
-parser.add_argument("--output_dir", type=str, required=True)
-parser.add_argument("--spec-file", type=str, default=None)
-parser.add_argument("--num_rounds", type=int, default=None)
-parser.add_argument("--max-local-steps", type=int, default=None)
-parser.add_argument("--dry-run-subset", type=int, default=None)
-parser.add_argument("--dry-run-clients", type=int, default=None)
-parser.add_argument("--method", type=str, default="both", choices=["proposed", "baseline", "both"])
-parser.add_argument("--sweep-settings", type=str, default=None)
-parser.add_argument("--seed", type=int, default=42)
-args = parser.parse_args()
+def parse_args():
+    p = argparse.ArgumentParser(description="FedLUAR experiment driver")
+    p.add_argument("--device", type=str, default="cpu")
+    p.add_argument("--data-root", type=str, default="datasets")
+    p.add_argument("--output_dir", type=str, required=True)
+    p.add_argument("--spec-file", type=str, default=None)
+    p.add_argument("--num_rounds", type=int, default=None)
+    p.add_argument("--max-local-steps", type=int, default=None)
+    p.add_argument("--dry-run-subset", type=int, default=None)
+    p.add_argument("--dry-run-clients", type=int, default=None)
+    p.add_argument("--method", type=str, default="both",
+                   choices=["proposed", "baseline", "both"])
+    p.add_argument("--sweep-settings", type=str, default=None)
+    p.add_argument("--seed", type=int, default=42)
+    return p.parse_args()
+
 
 # ---------------------------------------------------------------------------
-# Resolve device
+# Minimal logger satisfying the VanillaTrainer interface
 # ---------------------------------------------------------------------------
-device = torch.device(args.device)
+class _SimpleLogger:
+    def __init__(self, name=""):
+        self._name = name
 
-# ---------------------------------------------------------------------------
-# Hyperparameters from experiment spec (EXACT values)
-# ---------------------------------------------------------------------------
-LEARNING_RATE = 0.01
-BATCH_SIZE = 20
-NUM_ROUNDS = args.num_rounds if args.num_rounds is not None else 200
-NUM_CLIENTS = 128
-CLIENTS_PER_ROUND = 32
-LOCAL_STEPS = 20
-MOMENTUM = 0.9
-WEIGHT_DECAY = 0.0001
-SEED = args.seed
-DELTA = 2  # number of layers to recycle for FedLUAR
-DIRICHLET_ALPHA = 0.1
-NUM_CLASSES = 62
+    def log_title(self, titles):
+        self.titles = titles
 
-# Apply dry-run overrides
-if args.max_local_steps is not None:
-    LOCAL_STEPS = min(LOCAL_STEPS, args.max_local_steps)
+    def set_title(self, titles):
+        if not hasattr(self, "titles"):
+            self.titles = titles
 
-if args.dry_run_clients is not None:
-    NUM_CLIENTS = min(NUM_CLIENTS, args.dry_run_clients)
-    CLIENTS_PER_ROUND = min(CLIENTS_PER_ROUND, args.dry_run_clients)
+    def log_content(self, contents):
+        pass  # suppress per-step noise
 
-# ---------------------------------------------------------------------------
-# Seed everything
-# ---------------------------------------------------------------------------
-def seed_everything(seed):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+    def info(self, msg):
+        pass
 
-seed_everything(SEED)
+    def debug(self, msg):
+        pass
+
+    def error(self, msg):
+        print(f"[ERROR] {msg}", file=sys.stderr)
+
+    def warning(self, msg):
+        pass
+
 
 # ---------------------------------------------------------------------------
-# CNN model (same architecture as examples/resources/model/cnn.py for FEMNIST)
-# ---------------------------------------------------------------------------
-class CNN(nn.Module):
-    def __init__(self, num_channel, num_classes, num_pixel):
-        super().__init__()
-        self.conv1 = nn.Conv2d(num_channel, 32, kernel_size=5, padding=0, stride=1, bias=True)
-        self.conv2 = nn.Conv2d(32, 64, kernel_size=5, padding=0, stride=1, bias=True)
-        self.maxpool = nn.MaxPool2d(kernel_size=(2, 2))
-        self.act = nn.ReLU(inplace=False)
-        X = num_pixel
-        X = math.floor(1 + (X + 2 * 0 - 1 * (5 - 1) - 1) / 1)
-        X = X / 2
-        X = math.floor(1 + (X + 2 * 0 - 1 * (5 - 1) - 1) / 1)
-        X = X / 2
-        X = int(X)
-        self.fc1 = nn.Linear(64 * X * X, 512)
-        self.fc2 = nn.Linear(512, num_classes)
-
-    def forward(self, x):
-        x = self.act(self.conv1(x))
-        x = self.maxpool(x)
-        x = self.act(self.conv2(x))
-        x = self.maxpool(x)
-        x = torch.flatten(x, 1)
-        x = self.act(self.fc1(x))
-        x = self.fc2(x)
-        return x
-
-# ---------------------------------------------------------------------------
-# Simple Dataset wrapper
-# ---------------------------------------------------------------------------
-class SimpleDataset(TorchDataset):
-    def __init__(self, data_input, data_label):
-        self.data_input = data_input
-        self.data_label = data_label
-
-    def __len__(self):
-        return len(self.data_label)
-
-    def __getitem__(self, idx):
-        return self.data_input[idx], self.data_label[idx]
-
-# ---------------------------------------------------------------------------
-# Load FEMNIST from HDF5
-# ---------------------------------------------------------------------------
-import h5py
-
-def load_femnist_h5(data_root):
-    """Load FEMNIST from HDF5 files, return (all_pixels, all_labels) as tensors."""
-    train_h5_path = os.path.join(data_root, "FEMNIST", "fed_emnist_train.h5")
-    test_h5_path = os.path.join(data_root, "FEMNIST", "fed_emnist_test.h5")
-
-    if not os.path.exists(train_h5_path):
-        raise FileNotFoundError(f"FEMNIST train HDF5 not found at {train_h5_path}. "
-                                "Dataset must be pre-downloaded under --data-root.")
-    if not os.path.exists(test_h5_path):
-        raise FileNotFoundError(f"FEMNIST test HDF5 not found at {test_h5_path}. "
-                                "Dataset must be pre-downloaded under --data-root.")
-
-    def read_h5(path):
-        pixels_list, labels_list = [], []
-        with h5py.File(path, "r") as f:
-            examples = f["examples"]
-            for client_id in examples:
-                px = examples[client_id]["pixels"][:]
-                lb = examples[client_id]["label"][:]
-                pixels_list.append(px)
-                labels_list.append(lb)
-        all_pixels = np.concatenate(pixels_list, axis=0)
-        all_labels = np.concatenate(labels_list, axis=0)
-        return all_pixels, all_labels
-
-    train_pixels, train_labels = read_h5(train_h5_path)
-    test_pixels, test_labels = read_h5(test_h5_path)
-
-    # FEMNIST images are 28x28 grayscale
-    # Reshape to (N, 1, 28, 28)
-    if train_pixels.ndim == 2:
-        train_pixels = train_pixels.reshape(-1, 28, 28)
-    if test_pixels.ndim == 2:
-        test_pixels = test_pixels.reshape(-1, 28, 28)
-
-    train_x = torch.FloatTensor(train_pixels).unsqueeze(1)  # (N, 1, 28, 28)
-    train_y = torch.LongTensor(train_labels.astype(np.int64))
-    test_x = torch.FloatTensor(test_pixels).unsqueeze(1)
-    test_y = torch.LongTensor(test_labels.astype(np.int64))
-
-    return train_x, train_y, test_x, test_y
-
-# ---------------------------------------------------------------------------
-# Dirichlet non-IID partition
-# ---------------------------------------------------------------------------
-def dirichlet_partition(labels, num_clients, alpha, seed=42):
-    """
-    Partition dataset indices into num_clients shards using Dirichlet distribution.
-    Returns list of index arrays, one per client.
-    """
-    rng = np.random.RandomState(seed)
-    labels_np = labels.numpy() if isinstance(labels, torch.Tensor) else np.array(labels)
-    num_classes = int(labels_np.max()) + 1
-    n = len(labels_np)
-
-    # Group indices by class
-    class_indices = [np.where(labels_np == c)[0] for c in range(num_classes)]
-    for c in range(num_classes):
-        rng.shuffle(class_indices[c])
-
-    client_indices = [[] for _ in range(num_clients)]
-
-    for c in range(num_classes):
-        idx_c = class_indices[c]
-        if len(idx_c) == 0:
-            continue
-        proportions = rng.dirichlet([alpha] * num_clients)
-        # Balance proportions so each client gets at least something
-        proportions = proportions / proportions.sum()
-        splits = (proportions * len(idx_c)).astype(int)
-        # Fix rounding
-        diff = len(idx_c) - splits.sum()
-        for i in range(abs(diff)):
-            splits[i % num_clients] += 1 if diff > 0 else -1
-
-        start = 0
-        for i in range(num_clients):
-            end = start + splits[i]
-            client_indices[i].extend(idx_c[start:end].tolist())
-            start = end
-
-    # Shuffle each client's data
-    for i in range(num_clients):
-        rng.shuffle(client_indices[i])
-
-    return client_indices
-
-# ---------------------------------------------------------------------------
-# Accuracy metric (same as framework's acc.py, returns percentage)
+# Metric function matching framework expectation (numpy in, scalar out)
 # ---------------------------------------------------------------------------
 def accuracy_metric(y_true, y_pred):
     if len(y_pred.shape) == 1:
@@ -226,457 +87,538 @@ def accuracy_metric(y_true, y_pred):
         y_pred = y_pred.argmax(axis=1)
     return 100.0 * np.sum(y_pred == y_true) / y_pred.shape[0]
 
+
 # ---------------------------------------------------------------------------
-# Evaluate model on test set
+# ResNet20 for CIFAR-10  (standard 3-group, width 16-32-64)
+# ---------------------------------------------------------------------------
+class BasicBlock(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_planes, planes, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_planes, planes, 3, stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(planes)
+        self.conv2 = nn.Conv2d(planes, planes, 3, stride=1, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(planes)
+        self.shortcut = nn.Sequential()
+        if stride != 1 or in_planes != self.expansion * planes:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(in_planes, self.expansion * planes, 1, stride=stride, bias=False),
+                nn.BatchNorm2d(self.expansion * planes),
+            )
+
+    def forward(self, x):
+        out = F.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        out += self.shortcut(x)
+        return F.relu(out)
+
+
+class _ResNet(nn.Module):
+    def __init__(self, block, num_blocks, num_classes=10):
+        super().__init__()
+        self.in_planes = 16
+        self.conv1 = nn.Conv2d(3, 16, 3, stride=1, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(16)
+        self.layer1 = self._make_layer(block, 16, num_blocks[0], stride=1)
+        self.layer2 = self._make_layer(block, 32, num_blocks[1], stride=2)
+        self.layer3 = self._make_layer(block, 64, num_blocks[2], stride=2)
+        self.linear = nn.Linear(64 * block.expansion, num_classes)
+
+    def _make_layer(self, block, planes, num_blocks, stride):
+        strides = [stride] + [1] * (num_blocks - 1)
+        layers = []
+        for s in strides:
+            layers.append(block(self.in_planes, planes, s))
+            self.in_planes = planes * block.expansion
+        return nn.Sequential(*layers)
+
+    def forward(self, x):
+        out = F.relu(self.bn1(self.conv1(x)))
+        out = self.layer1(out)
+        out = self.layer2(out)
+        out = self.layer3(out)
+        out = F.avg_pool2d(out, 8)
+        out = out.view(out.size(0), -1)
+        return self.linear(out)
+
+
+def ResNet20(num_classes=10):
+    return _ResNet(BasicBlock, [3, 3, 3], num_classes=num_classes)
+
+
+# ---------------------------------------------------------------------------
+# Dirichlet non-IID partition (operates on label array, not on __getitem__)
+# ---------------------------------------------------------------------------
+def dirichlet_partition(targets, num_clients, alpha=0.1, seed=42):
+    rng = np.random.RandomState(seed)
+    if isinstance(targets, torch.Tensor):
+        targets = targets.numpy()
+    targets = np.array(targets)
+    num_classes = int(targets.max()) + 1
+    client_indices = [[] for _ in range(num_clients)]
+    for c in range(num_classes):
+        idx_c = np.where(targets == c)[0]
+        rng.shuffle(idx_c)
+        proportions = rng.dirichlet(np.repeat(alpha, num_clients))
+        proportions = proportions / proportions.sum()
+        splits = (np.cumsum(proportions) * len(idx_c)).astype(int)
+        parts = np.split(idx_c, splits[:-1])
+        for i, part in enumerate(parts):
+            client_indices[i].extend(part.tolist())
+    return client_indices
+
+
+# ---------------------------------------------------------------------------
+# Simple dataset wrapper (pre-loaded tensors)
+# ---------------------------------------------------------------------------
+class TensorDataset(torch.utils.data.Dataset):
+    def __init__(self, data_x, data_y):
+        self.data_x = data_x
+        self.data_y = data_y
+
+    def __len__(self):
+        return len(self.data_y)
+
+    def __getitem__(self, idx):
+        return self.data_x[idx], self.data_y[idx]
+
+
+# ---------------------------------------------------------------------------
+# Evaluation helper
 # ---------------------------------------------------------------------------
 def evaluate(model, test_loader, device):
     model.eval()
-    correct = 0
-    total = 0
+    correct = total = 0
     with torch.no_grad():
-        for data, target in test_loader:
-            data, target = data.to(device), target.to(device)
-            output = model(data)
-            pred = output.argmax(dim=1)
-            correct += (pred == target).sum().item()
-            total += target.size(0)
-    model.train()
+        for x, y in test_loader:
+            x, y = x.to(device), y.to(device)
+            pred = model(x).argmax(dim=1)
+            correct += (pred == y).sum().item()
+            total += y.size(0)
     return 100.0 * correct / total if total > 0 else 0.0
 
-# ---------------------------------------------------------------------------
-# Count model parameters (for comm cost)
-# ---------------------------------------------------------------------------
-def count_param_bytes(state_dict):
-    """Count total bytes of all tensors in a state_dict."""
-    total = 0
-    for k, v in state_dict.items():
-        total += v.numel() * v.element_size()
-    return total
 
 # ---------------------------------------------------------------------------
-# FedAvg aggregation (simple average of full models → updates)
+# Atomic JSON write
 # ---------------------------------------------------------------------------
-def fedavg_aggregate(global_state, client_updates, layer_names):
-    """Average client updates and apply to global state."""
-    new_state = {}
-    n = len(client_updates)
-    for name in layer_names:
-        avg_update = torch.zeros_like(global_state[name], dtype=torch.float32)
-        for cu in client_updates:
-            if name in cu:
-                avg_update += cu[name].to(avg_update.device).float()
-        avg_update /= n
-        new_state[name] = global_state[name].float() + avg_update
-    return new_state
-
-# ---------------------------------------------------------------------------
-# FedLUAR aggregation
-# ---------------------------------------------------------------------------
-class FedLUARAggregatorState:
-    def __init__(self, layer_names, delta, eps=1e-10):
-        self.layer_names = layer_names
-        self.delta = delta
-        self.eps = eps
-        self.recycling_set = set()  # set of layer indices
-        self.previous_global_update = {}
-
-    def init_prev_update(self, global_state):
-        for name in self.layer_names:
-            self.previous_global_update[name] = torch.zeros_like(global_state[name], device='cpu')
-
-    def aggregate(self, global_state, client_updates):
-        """
-        FedLUAR aggregation:
-        1. Average fresh (non-recycled) layer updates
-        2. Use previous global update for recycled layers
-        3. Compose and apply
-        4. Compute prioritization and select new recycling set
-        """
-        recycled_names = set()
-        for idx in self.recycling_set:
-            if idx < len(self.layer_names):
-                recycled_names.add(self.layer_names[idx])
-
-        n = len(client_updates)
-
-        # Aggregate fresh updates
-        aggregated_fresh = {}
-        for name in self.layer_names:
-            if name in recycled_names:
-                continue
-            avg = torch.zeros_like(global_state[name], dtype=torch.float32, device='cpu')
-            count = 0
-            for cu in client_updates:
-                if name in cu:
-                    avg += cu[name].cpu().float()
-                    count += 1
-            if count > 0:
-                avg /= count
-            aggregated_fresh[name] = avg
-
-        # Extract recycled updates
-        recycled_update = {}
-        for name in recycled_names:
-            recycled_update[name] = self.previous_global_update[name].clone()
-
-        # Compose global update
-        composed = {}
-        for name in self.layer_names:
-            if name in recycled_names:
-                composed[name] = recycled_update[name]
-            else:
-                composed[name] = aggregated_fresh[name]
-
-        # Apply global update
-        new_state = {}
-        for name in self.layer_names:
-            new_state[name] = global_state[name].cpu().float() + composed[name].float()
-
-        # Copy non-layer keys
-        for name in global_state:
-            if name not in new_state:
-                new_state[name] = global_state[name].clone().cpu()
-
-        # Store previous global update
-        for name in self.layer_names:
-            self.previous_global_update[name] = composed[name].clone()
-
-        # Compute prioritization scores (eq1)
-        scores = {}
-        for name in self.layer_names:
-            update_norm = torch.norm(composed[name].float()).item()
-            weight_norm = torch.norm(new_state[name].float()).item()
-            scores[name] = update_norm / (weight_norm + self.eps)
-
-        # Compute sampling probabilities (eq2)
-        inv_scores = {}
-        for name in self.layer_names:
-            inv_scores[name] = 1.0 / (scores[name] + self.eps)
-        total_inv = sum(inv_scores.values())
-        probs = []
-        for name in self.layer_names:
-            probs.append(inv_scores[name] / total_inv if total_inv > 0 else 1.0 / len(self.layer_names))
-
-        # Select recycling layers
-        n_layers = len(self.layer_names)
-        delta = min(self.delta, n_layers)
-        if delta > 0:
-            probs_arr = np.array(probs, dtype=np.float64)
-            probs_arr = probs_arr / probs_arr.sum()
-            chosen = np.random.choice(n_layers, size=delta, replace=False, p=probs_arr)
-            self.recycling_set = set(int(i) for i in chosen)
-        else:
-            self.recycling_set = set()
-
-        return new_state
-
-# ---------------------------------------------------------------------------
-# Client local training
-# ---------------------------------------------------------------------------
-def client_train(model, train_data, train_labels, local_steps, lr, momentum, weight_decay, device, batch_size):
-    """
-    Perform local SGD training for `local_steps` steps.
-    Returns the update dict (post - pre) on CPU.
-    """
-    model.to(device)
-    model.train()
-
-    # Snapshot pre-training state
-    pre_state = {k: v.clone().detach().cpu() for k, v in model.state_dict().items()}
-
-    optimizer = torch.optim.SGD(model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay)
-    loss_fn = nn.CrossEntropyLoss()
-
-    dataset = SimpleDataset(train_data, train_labels)
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=False)
-    data_iter = iter(loader)
-
-    for step in range(local_steps):
-        try:
-            x, y = next(data_iter)
-        except StopIteration:
-            data_iter = iter(loader)
-            x, y = next(data_iter)
-
-        x, y = x.to(device), y.to(device)
-        optimizer.zero_grad()
-        out = model(x)
-        loss = loss_fn(out, y)
-        loss.backward()
-        optimizer.step()
-
-    # Compute update
-    post_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-    update = {}
-    for k in post_state:
-        update[k] = post_state[k].float() - pre_state[k].float()
-
-    return update
-
-# ---------------------------------------------------------------------------
-# Run one method (FedAvg or FedLUAR)
-# ---------------------------------------------------------------------------
-def run_method(method_name, delta, global_model_init, client_datasets, test_loader,
-               num_rounds, clients_per_round, local_steps, lr, momentum, weight_decay,
-               batch_size, device, seed):
-    """
-    Run FL training loop.
-    method_name: 'FedAvg' or 'FedLUAR'
-    Returns: list of per-round test accuracies and total comm bytes
-    """
-    seed_everything(seed)
-
-    # Deep copy initial model
-    model = CNN(num_channel=1, num_classes=NUM_CLASSES, num_pixel=28)
-    model.load_state_dict(copy.deepcopy(global_model_init))
-    model.to(device)
-
-    # Get layer names (float params only)
-    layer_names = []
-    for name, param in model.state_dict().items():
-        if param.dtype in (torch.int32, torch.int64):
-            continue
-        layer_names.append(name)
-
-    global_state = {k: v.clone().cpu() for k, v in model.state_dict().items()}
-
-    # Setup aggregator state
-    luar_state = None
-    if method_name == "FedLUAR":
-        luar_state = FedLUARAggregatorState(layer_names, delta=delta)
-        luar_state.init_prev_update(global_state)
-
-    num_clients = len(client_datasets)
-    all_indices = list(range(num_clients))
-    acc_trace = []
-    total_comm_bytes = 0
-
-    # Compute full model size in bytes for reference
-    full_model_bytes = count_param_bytes(global_state)
-
-    for rnd in range(num_rounds):
-        # Select active clients
-        active = random.sample(all_indices, min(clients_per_round, num_clients))
-
-        # Determine which layer names are recycled (for FedLUAR comm cost)
-        recycled_names = set()
-        if luar_state is not None:
-            for idx in luar_state.recycling_set:
-                if idx < len(layer_names):
-                    recycled_names.add(layer_names[idx])
-
-        client_updates = []
-        round_comm_bytes = 0
-
-        for ci in active:
-            train_x, train_y = client_datasets[ci]
-
-            # Create a fresh copy of global model for this client
-            client_model = CNN(num_channel=1, num_classes=NUM_CLASSES, num_pixel=28)
-            client_model.load_state_dict(copy.deepcopy(global_state))
-
-            update = client_train(
-                client_model, train_x, train_y,
-                local_steps, lr, momentum, weight_decay, device, batch_size
-            )
-
-            # For FedLUAR, remove recycled layers from update (comm savings)
-            if method_name == "FedLUAR" and recycled_names:
-                partial_update = {k: v for k, v in update.items() if k not in recycled_names}
-                round_comm_bytes += count_param_bytes(partial_update)
-                client_updates.append(partial_update)
-            else:
-                round_comm_bytes += count_param_bytes(update)
-                client_updates.append(update)
-
-            del client_model
-
-        # Also count download: server -> each active client (full model)
-        round_comm_bytes += full_model_bytes * len(active)
-
-        total_comm_bytes += round_comm_bytes
-
-        # Aggregate
-        if method_name == "FedLUAR":
-            global_state = luar_state.aggregate(global_state, client_updates)
-        else:
-            global_state = fedavg_aggregate(global_state, client_updates, layer_names)
-            # Copy non-layer keys
-            for name in model.state_dict():
-                if name not in global_state:
-                    global_state[name] = model.state_dict()[name].clone().cpu()
-
-        # Load global state into model and evaluate
-        model.load_state_dict({k: v.clone() for k, v in global_state.items()}, strict=False)
-        model.to(device)
-        test_acc = evaluate(model, test_loader, device)
-        acc_trace.append(test_acc)
-
-        print(f"[{method_name}] Round {rnd+1}/{num_rounds}  Test Acc: {test_acc:.2f}%  "
-              f"Comm(round): {round_comm_bytes/1e6:.2f}MB  Comm(total): {total_comm_bytes/1e6:.2f}MB")
-
-    return acc_trace, total_comm_bytes
-
-# ---------------------------------------------------------------------------
-# Write result file atomically
-# ---------------------------------------------------------------------------
-def write_result_atomic(path, data):
+def atomic_write_json(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(data, f, indent=2)
         os.replace(tmp, path)
-    except:
+    except Exception:
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+
+# ===================================================================
+# MAIN
+# ===================================================================
 def main():
-    print(f"Device: {device}")
-    print(f"Data root: {args.data_root}")
-    print(f"Output dir: {args.output_dir}")
-    print(f"Method: {args.method}")
-    print(f"Rounds: {NUM_ROUNDS}, Clients: {NUM_CLIENTS}, Per-round: {CLIENTS_PER_ROUND}")
-    print(f"Local steps: {LOCAL_STEPS}, LR: {LEARNING_RATE}, Batch: {BATCH_SIZE}")
-    print(f"Delta (FedLUAR): {DELTA}")
+    args = parse_args()
+    device = torch.device(args.device)
 
-    # ---- Load data ----
-    print("Loading FEMNIST data...")
-    train_x, train_y, test_x, test_y = load_femnist_h5(args.data_root)
-    print(f"  Train: {train_x.shape}, Test: {test_x.shape}")
-    print(f"  Train labels range: [{train_y.min().item()}, {train_y.max().item()}]")
-    print(f"  Test labels range: [{test_y.min().item()}, {test_y.max().item()}]")
+    # --- Ensure framework imports resolve ---
+    framework_root = os.path.normpath(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "..", "..", "..", "..", "libraries", "appfl-opus",
+    ))
+    src_dir = os.path.join(framework_root, "src")
+    for d in (src_dir, framework_root):
+        if d not in sys.path:
+            sys.path.insert(0, d)
 
-    # ---- Apply dry-run-subset ----
+    # --- Import Phase-3 components ---
+    from appfl.algorithm.aggregator import FedLUARAggregator
+    from appfl.algorithm.aggregator.fedavg_aggregator import FedAvgAggregator
+    from appfl.algorithm.trainer import FedLUARTrainer
+    from appfl.algorithm.trainer.vanilla_trainer import VanillaTrainer
+    from omegaconf import DictConfig
+
+    # --- Hyperparameters ---
+    NUM_ROUNDS = args.num_rounds if args.num_rounds is not None else 200
+    NUM_CLIENTS = 128
+    CLIENTS_PER_ROUND = 32
+    LOCAL_STEPS = 20
+    BATCH_SIZE = 32
+    LR = 0.2
+    MOMENTUM = 0.9
+    WEIGHT_DECAY = 0.0001
+    LR_DECAY_FACTOR = 0.1
+    LR_DECAY_ROUNDS = {100, 150}
+    SEED = args.seed
+    DIRICHLET_ALPHA = 0.1
+
+    if args.max_local_steps is not None:
+        LOCAL_STEPS = min(LOCAL_STEPS, args.max_local_steps)
+    if args.dry_run_clients is not None:
+        NUM_CLIENTS = min(NUM_CLIENTS, args.dry_run_clients)
+        CLIENTS_PER_ROUND = min(CLIENTS_PER_ROUND, args.dry_run_clients)
+
+    # --- Seed ---
+    random.seed(SEED)
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(SEED)
+
+    # --- Sweep settings ---
+    ALL_SETTINGS = [
+        {"setting_name": "delta_0",  "delta": 0},
+        {"setting_name": "delta_4",  "delta": 4},
+        {"setting_name": "delta_8",  "delta": 8},
+        {"setting_name": "delta_12", "delta": 12},
+        {"setting_name": "delta_16", "delta": 16},
+    ]
+    if args.sweep_settings is not None:
+        requested = [s.strip() for s in args.sweep_settings.split(",")]
+        ALL_SETTINGS = [
+            s for s in ALL_SETTINGS
+            if s["setting_name"] in requested or str(s["delta"]) in requested
+        ]
+
+    run_proposed = args.method in ("proposed", "both")
+    run_baseline = args.method in ("baseline", "both")
+
+    # --- Load CIFAR-10 ---
+    print(f"[INFO] Loading CIFAR-10 from {args.data_root} ...")
+    transform_train = transforms.Compose([
+        transforms.RandomCrop(32, padding=4),
+        transforms.RandomHorizontalFlip(),
+        transforms.ToTensor(),
+        transforms.Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)),
+    ])
+    transform_test = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)),
+    ])
+
+    # Try several common sub-directory layouts
+    cifar_dir = args.data_root
+    for subdir in ("CIFAR10", "cifar10", "RawData", ""):
+        candidate = os.path.join(args.data_root, subdir) if subdir else args.data_root
+        if os.path.isdir(os.path.join(candidate, "cifar-10-batches-py")):
+            cifar_dir = candidate
+            break
+
+    train_dataset_raw = torchvision.datasets.CIFAR10(
+        cifar_dir, train=True, download=False, transform=transform_train,
+    )
+    test_dataset_raw = torchvision.datasets.CIFAR10(
+        cifar_dir, train=False, download=False, transform=transform_test,
+    )
+
+    # Optional dry-run subset
     if args.dry_run_subset is not None:
-        n_train = min(args.dry_run_subset, len(train_x))
-        n_test = min(args.dry_run_subset, len(test_x))
-        train_x = train_x[:n_train]
-        train_y = train_y[:n_train]
-        test_x = test_x[:n_test]
-        test_y = test_y[:n_test]
-        print(f"  [dry-run] Subset train={n_train}, test={n_test}")
+        n_tr = min(args.dry_run_subset, len(train_dataset_raw))
+        n_te = min(args.dry_run_subset, len(test_dataset_raw))
+        train_dataset_raw = torch.utils.data.Subset(train_dataset_raw, list(range(n_tr)))
+        test_dataset_raw = torch.utils.data.Subset(test_dataset_raw, list(range(n_te)))
 
-    # ---- Create test loader ----
-    test_dataset = SimpleDataset(test_x, test_y)
-    test_loader = DataLoader(test_dataset, batch_size=256, shuffle=False)
+    test_loader = torch.utils.data.DataLoader(
+        test_dataset_raw, batch_size=128, shuffle=False, num_workers=0,
+    )
 
-    # ---- Partition training data ----
-    print(f"Partitioning data with Dirichlet alpha={DIRICHLET_ALPHA} into {NUM_CLIENTS} clients...")
-    client_index_lists = dirichlet_partition(train_y, NUM_CLIENTS, DIRICHLET_ALPHA, seed=SEED)
+    # Extract targets array efficiently (no __getitem__ iteration)
+    if hasattr(train_dataset_raw, "targets"):
+        all_targets = np.array(train_dataset_raw.targets)
+    elif hasattr(train_dataset_raw, "dataset") and hasattr(train_dataset_raw.dataset, "targets"):
+        all_targets = np.array([train_dataset_raw.dataset.targets[i] for i in train_dataset_raw.indices])
+    else:
+        all_targets = np.array([train_dataset_raw[i][1] for i in range(len(train_dataset_raw))])
 
-    client_datasets = []
-    for i in range(NUM_CLIENTS):
-        indices = client_index_lists[i]
-        if len(indices) == 0:
-            # Give at least one sample to avoid empty clients
-            indices = [0]
-        cx = train_x[indices]
-        cy = train_y[indices]
-        client_datasets.append((cx, cy))
+    client_indices = dirichlet_partition(all_targets, NUM_CLIENTS, alpha=DIRICHLET_ALPHA, seed=SEED)
 
-    print(f"  Client dataset sizes: min={min(len(c[1]) for c in client_datasets)}, "
-          f"max={max(len(c[1]) for c in client_datasets)}, "
-          f"mean={np.mean([len(c[1]) for c in client_datasets]):.1f}")
+    # Pre-load per-client data as tensors
+    print(f"[INFO] Partitioning data for {NUM_CLIENTS} clients ...")
+    client_data = []
+    for ci in range(NUM_CLIENTS):
+        idxs = client_indices[ci]
+        if len(idxs) == 0:
+            idxs = [0]
+        xs, ys = [], []
+        for idx in idxs:
+            x, y = train_dataset_raw[idx]
+            xs.append(x)
+            ys.append(y)
+        client_data.append((torch.stack(xs), torch.tensor(ys, dtype=torch.long)))
 
-    # ---- Initialize global model ----
-    seed_everything(SEED)
-    init_model = CNN(num_channel=1, num_classes=NUM_CLASSES, num_pixel=28)
-    init_state = copy.deepcopy(init_model.state_dict())
+    # Model parameter counts for comm cost
+    ref_model = ResNet20()
+    total_params = sum(p.numel() for p in ref_model.parameters())
+    num_layers = len(list(ref_model.state_dict().keys()))
+    bytes_per_param = 4
+    del ref_model
+    print(f"[INFO] ResNet20: {total_params} params, {num_layers} state_dict keys")
 
-    # ---- Determine which methods to run ----
-    methods_to_run = []
-    if args.method in ("proposed", "both"):
-        methods_to_run.append(("FedLUAR", DELTA))
-    if args.method in ("baseline", "both"):
-        methods_to_run.append(("FedAvg", 0))
+    # ------------------------------------------------------------------
+    # Helper: run one FL training loop for a (method, setting) pair
+    # ------------------------------------------------------------------
+    def run_one(delta, setting_name, use_fedluar):
+        """Return (acc_trace, final_acc, comm_ratio, total_upload_bytes)."""
+        print(f"\n{'='*60}")
+        print(f"  Setting={setting_name}  delta={delta}  fedluar={use_fedluar}")
+        print(f"{'='*60}")
 
-    # Determine sweep settings
-    sweep_settings = None
-    if args.sweep_settings:
-        sweep_settings = [s.strip() for s in args.sweep_settings.split(",")]
+        # Deterministic per-setting seed
+        random.seed(SEED)
+        np.random.seed(SEED)
+        torch.manual_seed(SEED)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(SEED)
 
+        # Global model
+        global_model = ResNet20().to(device)
+        loss_fn = nn.CrossEntropyLoss()
+        layer_names = list(global_model.state_dict().keys())
+        recycling_ratio = delta / len(layer_names) if len(layer_names) > 0 else 0.0
+
+        # --- Create aggregator (Phase-3 component) ---
+        agg_cfg = DictConfig({
+            "client_weights_mode": "equal",
+            "recycling_ratio": recycling_ratio if use_fedluar else 0.0,
+        })
+        if use_fedluar:
+            aggregator = FedLUARAggregator(
+                model=copy.deepcopy(global_model),
+                aggregator_configs=agg_cfg,
+            )
+        else:
+            aggregator = FedAvgAggregator(
+                model=copy.deepcopy(global_model),
+                aggregator_configs=agg_cfg,
+            )
+
+        # --- Create per-client trainers (Phase-3 component) ---
+        trainers = []
+        for ci in range(NUM_CLIENTS):
+            cx, cy = client_data[ci]
+            ds = TensorDataset(cx, cy)
+            tcfg = DictConfig({
+                "device": str(device),
+                "mode": "step",
+                "num_local_steps": LOCAL_STEPS,
+                "optim": "SGD",
+                "optim_args": {"lr": LR, "momentum": MOMENTUM, "weight_decay": WEIGHT_DECAY},
+                "train_batch_size": BATCH_SIZE,
+                "val_batch_size": 128,
+                "train_data_shuffle": True,
+                "val_data_shuffle": False,
+                "do_validation": False,
+                "do_pre_validation": False,
+            })
+            logger = _SimpleLogger(name=f"Client{ci}")
+            TrainerCls = FedLUARTrainer if use_fedluar else VanillaTrainer
+            trainer = TrainerCls(
+                model=copy.deepcopy(global_model),
+                loss_fn=copy.deepcopy(loss_fn),
+                metric=accuracy_metric,
+                train_dataset=ds,
+                train_configs=tcfg,
+                logger=logger,
+            )
+            trainers.append(trainer)
+
+        current_lr = LR
+        acc_trace = []
+        total_uploaded_params = 0
+        all_client_ids = list(range(NUM_CLIENTS))
+
+        for rnd in range(NUM_ROUNDS):
+            t0 = time.time()
+
+            # LR step decay
+            if rnd in LR_DECAY_ROUNDS:
+                current_lr *= LR_DECAY_FACTOR
+                print(f"  [LR decay] round {rnd}: lr -> {current_lr:.6f}")
+
+            # Sample active clients
+            active = random.sample(all_client_ids, min(CLIENTS_PER_ROUND, NUM_CLIENTS))
+
+            # Get global params + recycling metadata from aggregator
+            if use_fedluar:
+                agg_out = aggregator.get_parameters()
+                if isinstance(agg_out, tuple):
+                    global_params, meta = agg_out
+                else:
+                    global_params, meta = agg_out, {"recycling_layer_indices": []}
+            else:
+                raw = aggregator.get_parameters()
+                if isinstance(raw, tuple):
+                    global_params = raw[0]
+                else:
+                    global_params = raw
+                meta = {"recycling_layer_indices": []}
+
+            # Ensure params on device
+            global_params_dev = {k: v.to(device) for k, v in global_params.items()}
+
+            recycling_indices = meta.get("recycling_layer_indices", [])
+            local_models = {}
+
+            for ci in active:
+                tr = trainers[ci]
+                tr.model.to(device)
+
+                # Set current LR (optimizer is recreated each train() call)
+                tr.train_configs.optim_args.lr = current_lr
+
+                # Load global parameters
+                if use_fedluar:
+                    tr.load_parameters((global_params_dev, meta))
+                else:
+                    tr.load_parameters(global_params_dev)
+
+                # Local training
+                tr.train()
+
+                # Collect local update
+                local_model = tr.get_parameters()
+                if isinstance(local_model, tuple):
+                    local_model = local_model[0]
+
+                # Move to device for aggregator
+                lm_dev = {k: v.to(device) for k, v in local_model.items()}
+                local_models[f"Client{ci}"] = lm_dev
+
+                # Track uploaded params
+                total_uploaded_params += sum(v.numel() for v in local_model.values())
+
+            # Aggregate
+            aggregator.aggregate(local_models)
+
+            # Evaluate
+            eval_out = aggregator.get_parameters()
+            eval_params = eval_out[0] if isinstance(eval_out, tuple) else eval_out
+            global_model.load_state_dict(eval_params)
+            global_model.to(device)
+            acc = evaluate(global_model, test_loader, device)
+            acc_trace.append(acc)
+
+            elapsed = time.time() - t0
+            if rnd % max(1, NUM_ROUNDS // 20) == 0 or rnd == NUM_ROUNDS - 1:
+                print(f"  Round {rnd+1}/{NUM_ROUNDS}: acc={acc:.2f}%  "
+                      f"recycled={len(recycling_indices)}  time={elapsed:.1f}s")
+
+        fedavg_total = total_params * CLIENTS_PER_ROUND * NUM_ROUNDS
+        comm_ratio = total_uploaded_params / fedavg_total if fedavg_total > 0 else 1.0
+        upload_bytes = total_uploaded_params * bytes_per_param
+        final_acc = acc_trace[-1] if acc_trace else 0.0
+
+        print(f"\n  => final_acc={final_acc:.2f}%  comm_ratio={comm_ratio:.4f}  "
+              f"upload_bytes={upload_bytes}")
+        return acc_trace, final_acc, comm_ratio, upload_bytes
+
+    # ------------------------------------------------------------------
+    # Run sweep
+    # ------------------------------------------------------------------
     results_dir = os.path.join(args.output_dir, "results")
     os.makedirs(results_dir, exist_ok=True)
 
-    for method_name, delta in methods_to_run:
-        print(f"\n{'='*60}")
-        print(f"Running {method_name} (delta={delta})")
-        print(f"{'='*60}")
+    fedluar_results = []
+    fedavg_results = []
 
-        acc_trace, total_comm_bytes = run_method(
-            method_name=method_name,
-            delta=delta,
-            global_model_init=init_state,
-            client_datasets=client_datasets,
-            test_loader=test_loader,
-            num_rounds=NUM_ROUNDS,
-            clients_per_round=CLIENTS_PER_ROUND,
-            local_steps=LOCAL_STEPS,
-            lr=LEARNING_RATE,
-            momentum=MOMENTUM,
-            weight_decay=WEIGHT_DECAY,
-            batch_size=BATCH_SIZE,
-            device=device,
-            seed=SEED,
+    for setting in ALL_SETTINGS:
+        delta = setting["delta"]
+        sname = setting["setting_name"]
+
+        # --- Proposed (FedLUAR) ---
+        if run_proposed:
+            at, fa, cr, ub = run_one(delta, sname, use_fedluar=True)
+            fedluar_results.append({
+                "metric_spec_id": "test_accuracy",
+                "method": "FedLUAR",
+                "setting_name": sname,
+                "sweep_variable": "delta",
+                "sweep_value": delta,
+                "primary_value": fa,
+                "accuracy_unit": "percentage",
+                "trace": at,
+                "num_rounds": len(at),
+                "not_reached": False,
+            })
+            fedluar_results.append({
+                "metric_spec_id": "comm_cost",
+                "method": "FedLUAR",
+                "setting_name": sname,
+                "sweep_variable": "delta",
+                "sweep_value": delta,
+                "primary_value": cr,
+                "unit": "ratio_to_fedavg",
+                "total_upload_bytes": ub,
+                "not_reached": False,
+            })
+            # Write incrementally
+            atomic_write_json(
+                os.path.join(results_dir, "fedluar_result.json"), fedluar_results
+            )
+
+        # --- Baseline (FedAvg) — only for delta_0 ---
+        if run_baseline and delta == 0:
+            at, fa, cr, ub = run_one(0, "delta_0", use_fedluar=False)
+            fedavg_results.append({
+                "metric_spec_id": "test_accuracy",
+                "method": "FedAvg",
+                "setting_name": "delta_0",
+                "sweep_variable": "delta",
+                "sweep_value": 0,
+                "primary_value": fa,
+                "accuracy_unit": "percentage",
+                "trace": at,
+                "num_rounds": len(at),
+                "not_reached": False,
+            })
+            fedavg_results.append({
+                "metric_spec_id": "comm_cost",
+                "method": "FedAvg",
+                "setting_name": "delta_0",
+                "sweep_variable": "delta",
+                "sweep_value": 0,
+                "primary_value": 1.0,
+                "unit": "ratio_to_fedavg",
+                "total_upload_bytes": ub,
+                "not_reached": False,
+            })
+            atomic_write_json(
+                os.path.join(results_dir, "fedavg_result.json"), fedavg_results
+            )
+
+    # If baseline requested but delta_0 wasn't in sweep, run it now
+    if run_baseline and not fedavg_results:
+        at, fa, cr, ub = run_one(0, "delta_0", use_fedluar=False)
+        fedavg_results.append({
+            "metric_spec_id": "test_accuracy",
+            "method": "FedAvg",
+            "setting_name": "delta_0",
+            "sweep_variable": "delta",
+            "sweep_value": 0,
+            "primary_value": fa,
+            "accuracy_unit": "percentage",
+            "trace": at,
+            "num_rounds": len(at),
+            "not_reached": False,
+        })
+        fedavg_results.append({
+            "metric_spec_id": "comm_cost",
+            "method": "FedAvg",
+            "setting_name": "delta_0",
+            "sweep_variable": "delta",
+            "sweep_value": 0,
+            "primary_value": 1.0,
+            "unit": "ratio_to_fedavg",
+            "total_upload_bytes": ub,
+            "not_reached": False,
+        })
+        atomic_write_json(
+            os.path.join(results_dir, "fedavg_result.json"), fedavg_results
         )
 
-        final_acc = acc_trace[-1] if acc_trace else 0.0
+    print("\n[INFO] Experiment complete.")
 
-        # Build result rows
-        setting_value = method_name
-        result_rows = []
-
-        # Row for test_accuracy metric
-        result_rows.append({
-            "metric_spec_id": "test_accuracy",
-            "method": method_name,
-            "setting": setting_value,
-            "primary_value": final_acc,
-            "accuracy_unit": "percentage",
-            "trace": acc_trace,
-            "num_rounds": NUM_ROUNDS,
-            "delta": delta,
-            "seed": SEED,
-        })
-
-        # Row for comm_cost metric
-        # Compute ratio to FedAvg comm cost: FedAvg sends full model each round
-        # For FedAvg baseline, ratio = 1.0. For FedLUAR, compute actual ratio.
-        # Full model bytes per param
-        full_model_bytes = count_param_bytes(init_state)
-        fedavg_total_comm = full_model_bytes * CLIENTS_PER_ROUND * NUM_ROUNDS * 2  # up + down
-        comm_ratio = total_comm_bytes / fedavg_total_comm if fedavg_total_comm > 0 else 1.0
-
-        result_rows.append({
-            "metric_spec_id": "comm_cost",
-            "method": method_name,
-            "setting": setting_value,
-            "primary_value": comm_ratio,
-            "unit": "ratio_to_fedavg",
-            "total_bytes": total_comm_bytes,
-            "num_rounds": NUM_ROUNDS,
-            "delta": delta,
-            "seed": SEED,
-        })
-
-        # Write result file
-        if method_name == "FedLUAR":
-            result_path = os.path.join(results_dir, "fedluar_result.json")
-        else:
-            result_path = os.path.join(results_dir, "fedavg_result.json")
-
-        write_result_atomic(result_path, result_rows)
-        print(f"  -> Wrote {result_path}")
-        print(f"  Final accuracy: {final_acc:.2f}%")
-        print(f"  Comm cost ratio: {comm_ratio:.4f}")
-        print(f"  Total comm bytes: {total_comm_bytes}")
-
-    print("\nDone.")
 
 if __name__ == "__main__":
     main()

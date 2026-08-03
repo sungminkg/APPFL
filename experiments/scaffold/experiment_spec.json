@@ -1,0 +1,123 @@
+{
+  "easiest_experiment": {
+    "dataset": "EMNIST",
+    "dataset_classes": 62,
+    "dataset_partition_source": "Cohen et al. (2017); paper partitions among 100 clients with s% i.i.d. and (100-s)% sorted by label",
+    "model": "logistic_regression",
+    "num_clients": 100,
+    "num_clients_source": "paper_reported",
+    "client_population": 100,
+    "clients_per_round": 20,
+    "clients_per_round_source": "paper_reported",
+    "participation_fraction": 0.2,
+    "num_rounds": 1000,
+    "num_rounds_source": "paper_reported",
+    "local_epochs": 5,
+    "local_epochs_source": "paper_reported",
+    "steps_per_epoch": 5,
+    "steps_per_epoch_source": "paper_reported",
+    "derived_local_steps": 25,
+    "batch_size": null,
+    "batch_size_source": "derived",
+    "batch_size_fraction": 0.2,
+    "learning_rate": 0.1,
+    "learning_rate_source": "explicit_deviation",
+    "global_learning_rate": 1.0,
+    "global_learning_rate_source": "paper_reported",
+    "lr_schedule": "constant",
+    "optimizer": "SGD",
+    "momentum": null,
+    "weight_decay": null,
+    "partition": "0% similarity: 0% i.i.d. + 100% sorted by label (fully heterogeneous)",
+    "metric": "rounds_to_target_accuracy",
+    "metric_spec": {
+      "id": "rounds_to_target_accuracy",
+      "family": "rounds_to_target",
+      "direction": "lower_better",
+      "unit": "rounds"
+    },
+    "metric_spec_id": "rounds_to_target_accuracy",
+    "primary_metric": "rounds_to_target_accuracy",
+    "metric_direction": "lower_better",
+    "metric_unit": "rounds",
+    "accuracy_unit": "percentage",
+    "source_accuracy_unit": "fraction",
+    "source_target_value": 0.5,
+    "target_value": 50.0,
+    "target_metric": "test_accuracy",
+    "claimed_value": "SCAFFOLD 152 rounds vs FedAvg 428 rounds at 5 local epochs, 0% similarity (Table 3)"
+  },
+  "sweep": {
+    "primary_variable": "local_epochs",
+    "settings": [
+      {
+        "local_epochs": 1,
+        "derived_local_steps": 5,
+        "similarity": "0%"
+      },
+      {
+        "local_epochs": 5,
+        "derived_local_steps": 25,
+        "similarity": "0%"
+      },
+      {
+        "local_epochs": 10,
+        "derived_local_steps": 50,
+        "similarity": "0%"
+      },
+      {
+        "local_epochs": 20,
+        "derived_local_steps": 100,
+        "similarity": "0%"
+      }
+    ],
+    "min_settings": 4,
+    "baseline_setting": {
+      "local_epochs": 1,
+      "note": "SGD baseline uses 1 epoch with full local data; for local update methods (SCAFFOLD, FedAvg), 1 epoch corresponds to 5 local steps"
+    }
+  },
+  "paper_numbers": {
+    "epochs_1_0pct_sim": {
+      "proposed_value": 77,
+      "baseline_value": 258,
+      "condition": {
+        "local_epochs": 1,
+        "similarity": "0%"
+      },
+      "source": "Table 3"
+    },
+    "epochs_5_0pct_sim": {
+      "proposed_value": 152,
+      "baseline_value": 428,
+      "condition": {
+        "local_epochs": 5,
+        "similarity": "0%"
+      },
+      "source": "Table 3"
+    },
+    "epochs_10_0pct_sim": {
+      "proposed_value": 286,
+      "baseline_value": 711,
+      "condition": {
+        "local_epochs": 10,
+        "similarity": "0%"
+      },
+      "source": "Table 3"
+    },
+    "epochs_20_0pct_sim": {
+      "proposed_value": 266,
+      "baseline_value": null,
+      "baseline_not_reached": true,
+      "condition": {
+        "local_epochs": 20,
+        "similarity": "0%"
+      },
+      "source": "Table 3, FedAvg shows 1k+ (did not reach 0.5 accuracy within 1000 rounds)"
+    }
+  },
+  "seed": 42,
+  "baseline_method": "FedAvg",
+  "degenerate_setting": "When control variates c_i are all set to 0, SCAFFOLD reduces to FedAvg",
+  "paper_deviations_notes": "1) Local learning rate (\u03b7_l): The paper states \u03b7_l is tuned individually for each algorithm but does not report the specific values used. We set \u03b7_l = 0.1 as a representative value (explicit_deviation). The global learning rate \u03b7_g = 1.0 is reported and fixed across all algorithms. 2) Batch size: The paper specifies batch size as 0.2 of local data (5 steps per epoch). The actual integer batch_size depends on the per-client dataset size after partitioning among 100 clients, so batch_size is left null with batch_size_fraction = 0.2 for the driver to compute at runtime. 3) SCAFFOLD uses Option II for control variate updates (no extra gradient computations). 4) SGD reference (317 rounds at 0% similarity) uses full local data per update (single large-batch step per round). 5) The paper uses EMNIST from Cohen et al. (2017); EMNIST has 62 classes (digits + uppercase + lowercase letters) for the ByClass split."
+}

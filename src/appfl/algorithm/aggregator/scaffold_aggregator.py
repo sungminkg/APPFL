@@ -1,33 +1,34 @@
 """
-SCAFFOLD Aggregator: Server-side aggregation for SCAFFOLD
+SCAFFOLD Aggregator: Server-side aggregator for SCAFFOLD
 (Stochastic Controlled Averaging for Federated Learning).
 
-Maintains global model x and server control variate c.
-
-Update rules (Eq. 5):
-    x <- x + (eta_g / |S|) * sum_{i in S} (y_i - x)
-    c <- c + (1/N) * sum_{i in S} (c_i+ - c_i)
-
-Clients may send their updates in several formats:
-  - A dict with keys "local_model", "control_variate_new", "control_variate_old"
-  - A plain state dict (parameter name -> tensor) representing model deltas
-  - A tuple of (state_dict, metadata_dict)
+Maintains the global model x and server control variate c.
+In aggregate(), receives client local models y_i and control variate
+deltas (via kwargs), computes the averaged model update with global
+step-size eta_g, and updates the server control variate c using
+the (|S|/N) scaling factor.
+In get_parameters(), returns (params, metadata) where metadata contains the
+server control variate tensors for broadcast to clients.
 """
 
-import copy
 import torch
+from typing import Union, Dict, OrderedDict, Any, Optional
 from omegaconf import DictConfig
-from typing import Union, Dict, OrderedDict, Any, Optional, Tuple
 from appfl.algorithm.aggregator.base_aggregator import BaseAggregator
+
+_DC_PREFIX = "__scaffold_dc__"
 
 
 class SCAFFOLDAggregator(BaseAggregator):
     """
-    SCAFFOLD server aggregator.
+    SCAFFOLD server-side aggregator.
 
-    Config fields (via aggregator_configs):
-        - global_lr (float): Server learning rate eta_g, default 1.0
-        - num_clients (int): Total number of clients N in the federation
+    Hyperparameters (set in aggregator_configs):
+        - eta_g / global_learning_rate / server_learning_rate (float):
+          Global step-size for model update. Default 1.0.
+        - num_clients_total / num_clients (int): Total number of clients N
+          in the federation. Used for the (|S|/N) scaling factor in the
+          server control variate update.
     """
 
     def __init__(
@@ -40,189 +41,158 @@ class SCAFFOLDAggregator(BaseAggregator):
         self.logger = logger
         self.aggregator_configs = aggregator_configs
 
-        # Support both "global_lr"/"eta_g" and "num_clients"/"total_clients"
-        self.eta_g = float(aggregator_configs.get("global_lr",
-                           aggregator_configs.get("eta_g", 1.0)))
-        self.total_clients = int(aggregator_configs.get("num_clients",
-                                 aggregator_configs.get("total_clients", 1)))
+        # Global step-size eta_g — check multiple config key names
+        self.eta_g = float(
+            aggregator_configs.get(
+                "eta_g",
+                aggregator_configs.get(
+                    "global_learning_rate",
+                    aggregator_configs.get("server_learning_rate", 1.0),
+                ),
+            )
+        )
 
-        self.global_state = None  # Will be initialized on first aggregate call
+        # Total number of clients N (for |S|/N scaling)
+        self.num_clients_total = int(
+            aggregator_configs.get(
+                "num_clients_total",
+                aggregator_configs.get("num_clients", 0),
+            )
+        )
 
-        # Initialize server control variate from model if available
-        self.server_control_variate = {}
-        if self.model is not None:
-            with torch.no_grad():
-                for name, param in self.model.state_dict().items():
-                    self.server_control_variate[name] = torch.zeros_like(
-                        param, dtype=torch.float32
-                    )
+        # Global model state — initialized on first aggregate() call
+        self.global_state: Optional[Dict[str, torch.Tensor]] = None
 
-        # Client sample sizes for potential weighted averaging
-        self._client_sample_sizes = {}
+        # Server control variate c — initialized on first aggregate() call
+        self.server_c: Optional[Dict[str, torch.Tensor]] = None
 
-    def set_client_sample_size(self, client_id, sample_size):
-        """Record the dataset size for a client."""
+        # Client sample sizes (for compatibility with framework)
+        self._client_sample_sizes: Dict[str, int] = {}
+
+    def set_client_sample_size(self, client_id: str, sample_size: int):
+        """Record a client's sample size."""
         self._client_sample_sizes[client_id] = sample_size
 
-    def get_parameters(
-        self, **kwargs
-    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+    def get_parameters(self, **kwargs) -> Any:
         """
-        Return the global model parameters and server control variate as a tuple.
-
-        Returns:
-            (global_model_dict, metadata_dict) where metadata contains
-            the server control variate c tensors keyed by parameter name.
+        Return (params, metadata) tuple where:
+          - params: Dict[str, Tensor] of global model parameters
+          - metadata: Dict containing 'server_control_variate' with
+            per-parameter control variate tensors
         """
-        if self.global_state is not None:
-            global_model = {k: v.clone() for k, v in self.global_state.items()}
-        elif self.model is not None:
-            global_model = copy.deepcopy(self.model.state_dict())
-        else:
-            raise ValueError("Model is not provided to the aggregator.")
-
-        metadata = {k: v.clone() for k, v in self.server_control_variate.items()}
-        return (global_model, metadata)
-
-    def _parse_client_entry(self, client_data):
-        """
-        Parse a single client's submission into (local_model, cv_new, cv_old).
-
-        Supports three formats:
-        1. Dict with keys "local_model", "control_variate_new", "control_variate_old"
-        2. Tuple of (state_dict, metadata_dict)
-        3. Plain state dict (parameter name -> tensor)
-
-        Returns:
-            (local_model_state_dict, control_variate_new_or_None, control_variate_old_or_None)
-        """
-        if isinstance(client_data, dict):
-            # Check if it's a structured dict with SCAFFOLD keys
-            if "local_model" in client_data:
-                local_model = client_data["local_model"]
-                cv_new = client_data.get("control_variate_new", None)
-                cv_old = client_data.get("control_variate_old", None)
-                return local_model, cv_new, cv_old
+        if self.global_state is None:
+            if self.model is not None:
+                params = {k: v.clone().detach() for k, v in self.model.state_dict().items()}
             else:
-                # Plain state dict (param_name -> tensor)
-                return client_data, None, None
-        elif isinstance(client_data, (tuple, list)):
-            # Tuple of (state_dict, metadata)
-            local_model = client_data[0]
-            metadata = client_data[1] if len(client_data) > 1 else {}
-            cv_delta = metadata.get("control_variate_delta", None) if isinstance(metadata, dict) else None
-            return local_model, None, None
+                raise ValueError("Model is not provided to the aggregator.")
         else:
-            return client_data, None, None
+            params = {k: v.clone() for k, v in self.global_state.items()}
+
+        # Build metadata with server control variate
+        if self.server_c is not None:
+            sc = {k: v.clone() for k, v in self.server_c.items()}
+        else:
+            # Before first aggregate, server_c is zero — create zeros from params
+            sc = {k: torch.zeros_like(v) for k, v in params.items()}
+
+        metadata = {"server_control_variate": sc}
+        return (params, metadata)
 
     def aggregate(
         self,
-        local_models: Dict[Union[str, int], Any],
+        local_models: Dict[Union[str, int], Union[Dict, OrderedDict]],
         **kwargs,
-    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
+    ) -> Dict:
         """
-        Aggregate client updates and update global model and server control variate.
+        Aggregate client models following SCAFFOLD (Eq 5).
 
-        Equation 5:
-            x <- x + (eta_g / |S|) * sum_{i in S} (y_i - x)
-            c <- c + (1/N) * sum_{i in S} (c_i+ - c_i)
+        local_models maps client_id -> y_i (full local model state after training).
 
-        Args:
-            local_models: Dict mapping client_id -> client submission.
-            **kwargs: Additional keyword arguments from scheduler.
+        Control variate deltas can be provided via:
+          - kwargs['client_control_variates_delta']: dict of client_id -> {name: delta_c tensor}
+          - Or packed into local_models with __scaffold_dc__ prefix keys.
 
-        Returns:
-            Tuple of (global_model_dict, metadata_dict) where metadata
-            contains the server_control_variate.
+        Updates:
+          x <- x + (eta_g / |S|) * sum_{i in S}(y_i - x)
+          c <- c + (1/N) * sum_{i in S}(delta_c_i)
         """
-        num_active = len(local_models)
+        # --- Extract control variate deltas from kwargs or from prefixed keys ---
+        cv_delta_from_kwargs = kwargs.get("client_control_variates_delta", None)
 
-        # Initialize global_state on first call
+        # Separate model params and any prefixed delta_c from local_models
+        client_models: Dict[Union[str, int], Dict[str, torch.Tensor]] = {}
+        client_delta_c_from_prefix: Dict[Union[str, int], Dict[str, torch.Tensor]] = {}
+
+        for client_id, model in local_models.items():
+            params = {}
+            dc = {}
+            for key, tensor in model.items():
+                if key.startswith(_DC_PREFIX):
+                    param_name = key[len(_DC_PREFIX):]
+                    dc[param_name] = tensor
+                else:
+                    params[key] = tensor
+            client_models[client_id] = params
+            if dc:
+                client_delta_c_from_prefix[client_id] = dc
+
+        # Use kwargs delta if provided, otherwise use prefix-extracted ones
+        client_delta_c = cv_delta_from_kwargs if cv_delta_from_kwargs is not None else client_delta_c_from_prefix
+
+        num_active = len(local_models)  # |S|
+        N = self.num_clients_total if self.num_clients_total > 0 else num_active
+
+        # --- Initialize global_state on first call ---
         if self.global_state is None:
             if self.model is not None:
+                model_sd = self.model.state_dict()
+                first_model = list(client_models.values())[0]
+                self.global_state = {}
                 with torch.no_grad():
-                    self.global_state = {
-                        name: param.clone().detach()
-                        for name, param in self.model.state_dict().items()
-                    }
+                    for name in first_model:
+                        if name in model_sd:
+                            self.global_state[name] = model_sd[name].clone().detach()
+                        else:
+                            self.global_state[name] = first_model[name].detach().clone()
             else:
-                raise ValueError("Model is not provided to the aggregator.")
+                first_model = list(client_models.values())[0]
+                self.global_state = {
+                    name: torch.zeros_like(tensor)
+                    for name, tensor in first_model.items()
+                }
 
-        # Initialize server control variate if empty
-        if not self.server_control_variate:
+        # --- Initialize server control variate on first call ---
+        if self.server_c is None:
+            self.server_c = {}
             with torch.no_grad():
-                for name in self.global_state:
-                    self.server_control_variate[name] = torch.zeros_like(
-                        self.global_state[name], dtype=torch.float32
-                    )
+                for name, tensor in self.global_state.items():
+                    self.server_c[name] = torch.zeros_like(tensor).float()
 
-        # Parse all client submissions
-        parsed = {}
-        for client_id, client_data in local_models.items():
-            parsed[client_id] = self._parse_client_entry(client_data)
-
-        # Also check kwargs for control variate deltas (from SyncScheduler transpose)
-        delta_c_per_client = kwargs.get("delta_c_i", {})
-
+        # --- Compute model and control variate updates ---
         with torch.no_grad():
+            # Eq 5 model update: x <- x + (eta_g / |S|) * sum(y_i - x)
             for name in self.global_state:
-                # ---- Model update: x <- x + (eta_g / |S|) * sum(y_i - x) ----
-                sum_delta_y = torch.zeros_like(self.global_state[name]).float()
-                for client_id, (local_model, _, _) in parsed.items():
-                    if name in local_model:
-                        # y_i - x
-                        delta = local_model[name].float() - self.global_state[name].float()
-                        sum_delta_y.add_(delta)
-
+                x = self.global_state[name].float()
+                sum_delta = torch.zeros_like(x)
+                for client_id, model_params in client_models.items():
+                    if name in model_params:
+                        y_i = model_params[name].float()
+                        sum_delta = sum_delta + (y_i - x)
                 self.global_state[name] = (
-                    self.global_state[name].float()
-                    + (self.eta_g / num_active) * sum_delta_y
+                    x + (self.eta_g / num_active) * sum_delta
                 ).to(self.global_state[name].dtype)
 
-                # ---- Control variate update: c <- c + (1/N) * sum(c_i+ - c_i) ----
-                has_cv_from_parsed = any(
-                    cv_new is not None for _, (_, cv_new, _) in parsed.items()
-                )
-                has_cv_from_kwargs = bool(delta_c_per_client)
+            # Eq 5 control variate update: c <- c + (1/N) * sum(delta_c_i)
+            if client_delta_c:
+                for name in self.server_c:
+                    sum_dc = torch.zeros_like(self.server_c[name])
+                    for client_id, dc in client_delta_c.items():
+                        if name in dc:
+                            sum_dc = sum_dc + dc[name].float()
+                    self.server_c[name] = self.server_c[name] + (1.0 / N) * sum_dc
 
-                if has_cv_from_parsed:
-                    sum_delta_c = torch.zeros_like(
-                        self.server_control_variate[name]
-                    ).float()
-                    for client_id, (_, cv_new, cv_old) in parsed.items():
-                        if cv_new is not None and cv_old is not None:
-                            if name in cv_new and name in cv_old:
-                                delta_c = cv_new[name].float() - cv_old[name].float()
-                                sum_delta_c.add_(delta_c)
-                    # c <- c + (1/N) * sum(c_i+ - c_i)
-                    self.server_control_variate[name] = (
-                        self.server_control_variate[name].float()
-                        + (1.0 / self.total_clients) * sum_delta_c
-                    )
-                elif has_cv_from_kwargs:
-                    # Control variate deltas provided via kwargs (already as deltas)
-                    sum_delta_c = torch.zeros_like(
-                        self.server_control_variate[name]
-                    ).float()
-                    for client_id, delta_c in delta_c_per_client.items():
-                        if name in delta_c:
-                            sum_delta_c.add_(delta_c[name].float())
-                    # c <- c + (|S|/N) * (1/|S|) * sum(delta_c_i)
-                    # = c + (1/N) * sum(delta_c_i)
-                    self.server_control_variate[name] = (
-                        self.server_control_variate[name].float()
-                        + (1.0 / self.total_clients) * sum_delta_c
-                    )
-
-        # Update the model if provided
+        # Sync model object with global_state
         if self.model is not None:
             self.model.load_state_dict(self.global_state, strict=False)
 
-        # Return tuple of (global_model, metadata with server control variate)
-        global_model = {k: v.clone() for k, v in self.global_state.items()}
-        metadata = {
-            "server_control_variate": {
-                k: v.clone() for k, v in self.server_control_variate.items()
-            }
-        }
-        return (global_model, metadata)
+        return {k: v.clone() for k, v in self.global_state.items()}

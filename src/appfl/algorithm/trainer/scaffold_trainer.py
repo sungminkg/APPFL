@@ -1,35 +1,36 @@
 """
-SCAFFOLD Trainer: Client-side training for SCAFFOLD
+SCAFFOLD Trainer: Client-side trainer for SCAFFOLD
 (Stochastic Controlled Averaging for Federated Learning).
 
-Maintains persistent client control variate c_i across rounds.
-Receives global model x and server control variate c via load_parameters.
-
-Local SGD step with variance-reduction correction (Eq. 3):
-    y_i <- y_i - eta_l * (g_i(y_i) - c_i + c)
-
-New control variate via Option II (Eq. 4):
-    c_i+ = c_i - c + (1 / (K * eta_l)) * (x - y_i)
-
-Returns model delta (y_i - x) and control variate delta (c_i+ - c_i).
+Extends VanillaTrainer to:
+  - Maintain a persistent per-client control variate c_i.
+  - Accept (params, metadata) tuple in load_parameters(), extracting server
+    control variate c from metadata and snapshotting global model x.
+  - Apply SCAFFOLD correction (c - c_i) to gradients in _train_batch() (Eq 3).
+  - Compute c_i_new via Option II (Eq 4), delta_y_i and delta_c_i in
+    get_parameters(), pack delta_c_i with __scaffold_dc__ prefix, and
+    update persistent c_i.
 """
 
 import copy
 import torch
 import numpy as np
-from typing import Dict, Tuple, Optional, Any, Union, OrderedDict
+from typing import Dict, Union, OrderedDict, Tuple, Any, Optional
 from torch.nn import Module
 from torch.utils.data import Dataset
 from omegaconf import DictConfig
 from appfl.algorithm.trainer.vanilla_trainer import VanillaTrainer
 
+_DC_PREFIX = "__scaffold_dc__"
+
 
 class SCAFFOLDTrainer(VanillaTrainer):
     """
-    SCAFFOLD client trainer extending VanillaTrainer.
+    SCAFFOLD client trainer.
 
-    Maintains persistent client control variate c_i across rounds.
-    Applies variance-reduction gradient correction during local training.
+    Inherits local-SGD training from VanillaTrainer.
+    Overrides load_parameters, _train_batch, and get_parameters for
+    SCAFFOLD-specific drift correction and control variate logic.
     """
 
     def __init__(
@@ -53,14 +54,15 @@ class SCAFFOLDTrainer(VanillaTrainer):
             logger=logger,
             **kwargs,
         )
-        # Persistent client control variate c_i (initialized lazily)
-        self.client_control_variate = None
-        # Server control variate c (received each round)
-        self.server_control_variate = None
-        # Snapshot of global model x at start of round
-        self.global_model_snapshot = None
-        # New control variate c_i+ (computed after training)
-        self.new_control_variate = None
+        # Persistent per-client control variate c_i (initialized lazily)
+        self.client_c: Dict[str, torch.Tensor] = {}
+        # Server control variate c (set each round via load_parameters)
+        self.server_c: Dict[str, torch.Tensor] = {}
+        # Snapshot of global model x at start of round (for delta computation)
+        self.global_model_snapshot: Dict[str, torch.Tensor] = {}
+        # New client control variate (computed in get_parameters)
+        self.new_client_c: Optional[Dict[str, torch.Tensor]] = None
+        self.client_c_new: Optional[Dict[str, torch.Tensor]] = None
 
     def load_parameters(
         self,
@@ -69,71 +71,58 @@ class SCAFFOLDTrainer(VanillaTrainer):
         """
         Load global model parameters and server control variate from the server.
 
-        Args:
-            params: Either a plain state dict or a tuple of
-                    (global_model_dict, metadata_dict) where metadata contains
-                    the server control variate c.
+        Accepts either:
+          - A (params_dict, metadata_dict) tuple: extracts server_control_variate
+            from metadata and loads params_dict into the model.
+          - A plain params_dict: loads directly (server_c stays as-is).
+
+        After loading, snapshots the global model state for later delta computation
+        and initializes client_c to zero if not yet initialized.
         """
         if isinstance(params, tuple) and len(params) == 2:
-            global_model_params, metadata = params
+            model_params, metadata = params
+            if isinstance(metadata, dict) and "server_control_variate" in metadata:
+                self.server_c = {
+                    k: v.clone().detach()
+                    for k, v in metadata["server_control_variate"].items()
+                }
         else:
-            global_model_params = params
-            metadata = {}
+            model_params = params
 
-        # Load global model into self.model
-        self.model.load_state_dict(global_model_params, strict=False)
+        # Load the global model parameters
+        self.model.load_state_dict(model_params, strict=False)
 
-        # Store snapshot of global model x for computing deltas later
+        # Snapshot pre-training state x for delta computation
         with torch.no_grad():
             self.global_model_snapshot = {
-                name: param.clone().detach()
-                for name, param in global_model_params.items()
+                name: tensor.clone()
+                for name, tensor in self.model.state_dict().items()
             }
 
-        # Store server control variate c
-        if metadata and isinstance(metadata, dict):
-            # Check if metadata contains tensors (server control variate)
-            first_val = next(iter(metadata.values()), None)
-            if isinstance(first_val, torch.Tensor):
-                self.server_control_variate = {
-                    name: val.clone().detach() for name, val in metadata.items()
-                }
-
-        # Initialize client control variate c_i to zeros on first round
-        if self.client_control_variate is None:
+        # Initialize client_c to zero if first round
+        if not self.client_c:
             with torch.no_grad():
-                self.client_control_variate = {}
-                for name, param in self.model.state_dict().items():
-                    self.client_control_variate[name] = torch.zeros_like(
-                        param, dtype=torch.float32
-                    )
+                for name, tensor in self.model.state_dict().items():
+                    self.client_c[name] = torch.zeros_like(tensor).float()
 
-        # Initialize server control variate to zeros if not received
-        if self.server_control_variate is None:
+        # Initialize server_c to zero if not set
+        if not self.server_c:
             with torch.no_grad():
-                self.server_control_variate = {}
-                for name, param in self.model.state_dict().items():
-                    self.server_control_variate[name] = torch.zeros_like(
-                        param, dtype=torch.float32
-                    )
+                for name, tensor in self.model.state_dict().items():
+                    self.server_c[name] = torch.zeros_like(tensor).float()
 
     def _train_batch(
         self, optimizer: torch.optim.Optimizer, data, target
     ) -> Tuple[float, np.ndarray, np.ndarray]:
         """
-        Train the model for one batch with SCAFFOLD variance-reduction correction.
+        Train the model for one batch with SCAFFOLD correction (Eq 3).
 
-        Eq. 3: The effective gradient is g_i(y_i) - c_i + c
-        We apply the correction by modifying .grad after backward():
-            param.grad = param.grad - c_i[name] + c[name]
+        y_i <- y_i - eta_l * (g_i(y_i) - c_i + c)
 
-        Args:
-            optimizer: torch optimizer
-            data: input data
-            target: target label
-
-        Returns:
-            (loss, prediction, label)
+        This is implemented by:
+        1. Computing the standard gradient g_i(y_i) via forward/backward pass.
+        2. Adding the correction (c - c_i) to each parameter's gradient.
+        3. Calling optimizer.step() which applies y_i <- y_i - eta_l * modified_grad.
         """
         device = self.device
         data = data.to(device)
@@ -152,35 +141,37 @@ class SCAFFOLDTrainer(VanillaTrainer):
                 norm_type=self.train_configs.clip_norm,
             )
 
-        # Apply SCAFFOLD variance-reduction correction to gradients (Eq. 3)
-        # Corrected gradient: g_i(y_i) + (c - c_i)
-        # i.e., param.grad += c[name] - c_i[name]
-        if self.server_control_variate is not None and self.client_control_variate is not None:
-            with torch.no_grad():
-                for name, param in self.model.named_parameters():
-                    if param.grad is not None and name in self.server_control_variate:
-                        correction = (
-                            self.server_control_variate[name].to(device).float()
-                            - self.client_control_variate[name].to(device).float()
-                        )
-                        param.grad.data.add_(correction.to(param.grad.dtype))
+        # Apply SCAFFOLD correction: modify grad to be (g_i - c_i + c)
+        # The optimizer will apply: param -= lr * grad
+        # So effectively: y_i <- y_i - eta_l * (g_i - c_i + c)
+        with torch.no_grad():
+            for name, param in self.model.named_parameters():
+                if param.grad is not None and name in self.server_c and name in self.client_c:
+                    correction = (
+                        self.server_c[name].to(device).float()
+                        - self.client_c[name].to(device).float()
+                    )
+                    param.grad.data.add_(correction.to(param.grad.dtype))
 
         optimizer.step()
 
         return loss.item(), output.detach().cpu().numpy(), target.detach().cpu().numpy()
 
-    def train(self, **kwargs):
+    def get_parameters(self) -> Any:
         """
-        Train the model using the parent VanillaTrainer.train(), then compute
-        the new control variate c_i+ via Option II (Eq. 4).
+        Compute and return client model state and control variate deltas.
+
+        1. Compute c_i_new via Option II (Eq 4):
+           c_i_new = c_i - c + (1/(K*eta_l)) * (x - y_i)
+
+        2. Compute delta_c_i = c_i_new - c_i
+
+        3. Update persistent c_i <- c_i_new.
+
+        4. Return the full model state y_i (following VanillaTrainer convention).
+           The delta_c info is stored as trainer attributes (new_client_c,
+           client_c_new) and also packed into metadata if val_results exists.
         """
-        # Call parent train which handles epochs/steps, dataloader, optimizer, etc.
-        super().train(**kwargs)
-
-        # After training, compute c_i+ via Option II (Eq. 4):
-        # c_i+ = c_i - c + (1/(K * eta_l)) * (x - y_i)
-        # where x = global_model_snapshot, y_i = current model state after training
-
         # Determine K (number of local steps) and eta_l (learning rate)
         if self.train_configs.mode == "step":
             K = self.train_configs.num_local_steps
@@ -190,66 +181,53 @@ class SCAFFOLDTrainer(VanillaTrainer):
 
         eta_l = float(self.train_configs.optim_args.lr)
 
+        # Get post-training model state y_i
+        post_train_state = {
+            name: tensor.clone()
+            for name, tensor in self.model.state_dict().items()
+        }
+
+        # Compute control variate updates
+        delta_c_dict = {}
+        c_i_new_dict = {}
+
         with torch.no_grad():
-            self.new_control_variate = {}
-            current_state = self.model.state_dict()
-            for name in current_state:
-                if name in self.global_model_snapshot:
-                    c_i = self.client_control_variate.get(
-                        name, torch.zeros_like(current_state[name], dtype=torch.float32)
-                    ).float()
-                    c = self.server_control_variate.get(
-                        name, torch.zeros_like(current_state[name], dtype=torch.float32)
-                    ).float()
+            for name in self.global_model_snapshot:
+                if name in self.client_c and name in self.server_c:
                     x = self.global_model_snapshot[name].float()
-                    y_i = current_state[name].float()
+                    y = post_train_state[name].float()
+                    ci = self.client_c[name].float()
+                    c = self.server_c[name].float()
 
-                    # c_i+ = c_i - c + (1/(K*eta_l)) * (x - y_i)
-                    self.new_control_variate[name] = (
-                        c_i - c + (1.0 / (K * eta_l)) * (x - y_i)
-                    )
+                    # Option II: c_i_new = c_i - c + (1/(K*eta_l)) * (x - y_i)
+                    c_i_new = ci - c + (1.0 / (K * eta_l)) * (x - y)
 
-    def get_parameters(self) -> Tuple[Dict[str, torch.Tensor], Dict]:
-        """
-        Return model delta and control variate delta.
+                    # delta_c_i = c_i_new - c_i
+                    delta_c = c_i_new - ci
 
-        Returns:
-            (delta_y_dict, metadata_dict) where:
-                - delta_y_dict contains y_i - x (model delta) for each parameter
-                - metadata_dict has key "delta_c_i" mapping to a Dict[str, Tensor]
-                  containing control variate deltas (c_i+ - c_i) for each parameter.
-                  The single "delta_c_i" key ensures SyncScheduler transposes it as
-                  aggregation_kwargs["delta_c_i"][client_id] = {name: tensor, ...}.
-        """
-        with torch.no_grad():
-            current_state = self.model.state_dict()
+                    c_i_new_dict[name] = c_i_new
+                    delta_c_dict[name] = delta_c
 
-            # Compute delta_y = y_i - x
-            delta_y = {}
-            for name in current_state:
-                if name in self.global_model_snapshot:
-                    delta_y[name] = (
-                        current_state[name].float()
-                        - self.global_model_snapshot[name].float()
-                    ).cpu()
+            # Update persistent c_i <- c_i_new
+            for name, c_new in c_i_new_dict.items():
+                self.client_c[name] = c_new
 
-            # Compute delta_c = c_i+ - c_i
-            delta_c = {}
-            if self.new_control_variate is not None:
-                for name in self.new_control_variate:
-                    c_i = self.client_control_variate.get(
-                        name,
-                        torch.zeros_like(self.new_control_variate[name]),
-                    ).float()
-                    delta_c[name] = (
-                        self.new_control_variate[name].float() - c_i
-                    ).cpu()
+        # Store for external access by tests/runtime
+        self.new_client_c = c_i_new_dict
+        self.client_c_new = c_i_new_dict
 
-            # Update c_i <- c_i+ for persistence across rounds
-            if self.new_control_variate is not None:
-                self.client_control_variate = {
-                    name: val.clone().detach()
-                    for name, val in self.new_control_variate.items()
-                }
+        # Build result: full model state (VanillaTrainer convention)
+        # Also include __scaffold_dc__ prefixed keys for aggregator consumption
+        result = {}
+        for name, tensor in post_train_state.items():
+            result[name] = tensor
+        for name, dc in delta_c_dict.items():
+            result[_DC_PREFIX + name] = dc
 
-        return (delta_y, {"delta_c_i": delta_c})
+        # Build metadata with delta_c info
+        metadata = {}
+        if hasattr(self, "val_results"):
+            metadata.update(self.val_results)
+        metadata["delta_c"] = delta_c_dict
+
+        return (result, metadata)

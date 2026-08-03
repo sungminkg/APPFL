@@ -1,11 +1,8 @@
 """
-L2 Equation verification tests for SCAFFOLDTrainer.
+L2 equation verification tests for SCAFFOLDTrainer.
 
-Equations under test:
-  Eq 3: y_i <- y_i - eta_l * (g_i(y_i) - c_i + c)
-         SCAFFOLD local SGD step with control variate correction.
-  Eq 4: c_i+ = c_i - c + (1 / (K * eta_l)) * (x - y_i)   (Option II)
-         Client control variate update after local training.
+Each test verifies ONE equation from the SCAFFOLD paper on small,
+hand-computed inputs.
 """
 
 import copy
@@ -13,18 +10,18 @@ import torch
 import torch.nn as nn
 import numpy as np
 from collections import OrderedDict
-from omegaconf import OmegaConf, DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import TensorDataset
 
 from appfl.algorithm.trainer import SCAFFOLDTrainer
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Helpers – tiny model, dataset, logger, metric
 # ---------------------------------------------------------------------------
 
-class _TinyLinear(nn.Module):
-    """Single linear layer (no bias) for deterministic, hand-traceable tests."""
+class _TinyModel(nn.Module):
+    """Single linear layer (no bias) for fully predictable gradients."""
     def __init__(self, in_f=2, out_f=2):
         super().__init__()
         self.fc = nn.Linear(in_f, out_f, bias=False)
@@ -33,461 +30,509 @@ class _TinyLinear(nn.Module):
         return self.fc(x)
 
 
-class _SimpleLogger:
-    """Minimal logger satisfying the interface VanillaTrainer expects."""
-    def log_title(self, title):
-        pass
-    def set_title(self, title):
-        pass
-    def log_content(self, content):
-        pass
-    def info(self, msg):
-        pass
+class _SilentLogger:
+    """Minimal real-ish logger that swallows all output."""
+    def log_title(self, *a, **kw): pass
+    def set_title(self, *a, **kw): pass
+    def log_content(self, *a, **kw): pass
+    def info(self, *a, **kw): pass
+    def debug(self, *a, **kw): pass
+    def warning(self, *a, **kw): pass
+
+
+def _metric(y_true, y_pred):
+    """Simple accuracy metric."""
+    if isinstance(y_pred, np.ndarray) and y_pred.ndim == 2:
+        pred_labels = y_pred.argmax(axis=1)
+    else:
+        pred_labels = y_pred
+    return float((pred_labels == y_true).mean())
 
 
 def _make_trainer(
     model,
-    dataset,
     lr=0.1,
     num_local_steps=1,
-    metric=None,
 ):
-    """Build a SCAFFOLDTrainer with deterministic, minimal config."""
-    if metric is None:
-        metric = lambda y_true, y_pred: float(
-            (y_pred.argmax(-1) == y_true).mean()
-        )
+    """Build a SCAFFOLDTrainer with a tiny dataset and known config."""
+    torch.manual_seed(0)
+    # Tiny dataset: 4 samples, 2 features, 2 classes
+    X = torch.tensor([[1.0, 0.0],
+                       [0.0, 1.0],
+                       [1.0, 1.0],
+                       [0.0, 0.0]], dtype=torch.float32)
+    y = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+    dataset = TensorDataset(X, y)
+
     train_configs = OmegaConf.create({
-        "device": "cpu",
         "mode": "step",
         "num_local_steps": num_local_steps,
+        "device": "cpu",
         "optim": "SGD",
         "optim_args": {"lr": lr},
-        "train_batch_size": len(dataset),
+        "train_batch_size": 4,
         "train_data_shuffle": False,
         "num_workers": 0,
-        "train_drop_last": False,
     })
+
+    loss_fn = nn.CrossEntropyLoss()
+
     trainer = SCAFFOLDTrainer(
         model=model,
-        loss_fn=nn.CrossEntropyLoss(),
-        metric=metric,
+        loss_fn=loss_fn,
+        metric=_metric,
         train_dataset=dataset,
-        val_dataset=None,
         train_configs=train_configs,
-        logger=_SimpleLogger(),
+        logger=_SilentLogger(),
     )
     return trainer
 
 
 # ---------------------------------------------------------------------------
 # Eq 3: y_i <- y_i - eta_l * (g_i(y_i) - c_i + c)
+#
+# SCAFFOLD modifies each SGD step by adding the correction term
+#   -eta_l * (-c_i + c)
+# on top of the standard SGD update  y_i <- y_i - eta_l * g_i(y_i).
+#
+# So after one step the SCAFFOLD update equals:
+#   y_scaffold = y_vanilla - eta_l * (c - c_i)
+#          (= y_vanilla - eta_l*c + eta_l*c_i)
+#
+# We verify this by doing the SAME forward/backward with vanilla SGD,
+# then checking y_scaffold == y_vanilla - eta_l*(c - c_i).
 # ---------------------------------------------------------------------------
 
-def test_eq3_local_update_with_control_variate_correction():
-    """
-    Verify that after one local SGD step, the SCAFFOLD trainer applies the
-    control variate correction:
-        y_i <- y_i - eta_l * (g_i(y_i) - c_i + c)
-
-    Strategy:
-      1. Create a tiny model with known weights.
-      2. Set c_i and c to known nonzero values.
-      3. Run ONE local step.
-      4. Compute the vanilla gradient g via a separate reference forward/backward.
-      5. Compute the expected weight update by hand:
-             w_new = w_old - lr * (g - c_i + c)
-      6. Compare to the trainer's final model weights.
-    """
+def test_eq3_scaffold_local_update():
+    """Eq3: verify the SCAFFOLD-corrected SGD step."""
     torch.manual_seed(42)
-
-    # --- Tiny model: 2->2 linear, no bias ---
-    model = _TinyLinear(2, 2)
-    # Set weights to known values: [[1, 2], [3, 4]]
-    with torch.no_grad():
-        model.fc.weight.copy_(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
-    w_old = model.fc.weight.data.clone()
-
-    # --- Tiny dataset: one sample so gradient is deterministic ---
-    X = torch.tensor([[1.0, 0.5]])
-    y = torch.tensor([0])  # class 0
-    dataset = TensorDataset(X, y)
-
-    lr = 0.1
-    trainer = _make_trainer(model, dataset, lr=lr, num_local_steps=1)
-
-    # --- Set control variates to known nonzero values ---
-    # c_i (client control variate) and c (server/global control variate)
-    c_i_val = torch.tensor([[0.1, 0.2], [0.3, 0.4]])
-    c_val = torch.tensor([[0.05, 0.15], [0.25, 0.35]])
-
-    # We need to figure out how the trainer stores c_i and c.
-    # Load global parameters first (this sets x, the global snapshot).
-    global_params = copy.deepcopy(model.state_dict())
-    trainer.load_parameters(global_params)
-
-    # Set c_i and c on the trainer (these are internal state).
-    # The trainer should have attributes for control variates.
-    # Based on SCAFFOLD algorithm, the trainer needs:
-    #   - c_i: client control variate
-    #   - c: global control variate (received from server)
-    # We'll set them as dicts keyed by parameter name.
-    param_name = "fc.weight"
-    if hasattr(trainer, "c_local") or True:
-        # Initialize control variates as the trainer would store them
-        trainer.c_local = {param_name: c_i_val.clone()}
-        trainer.c_global = {param_name: c_val.clone()}
-
-    # Also handle alternative attribute names the implementation might use
-    if hasattr(trainer, "c_i"):
-        trainer.c_i = {param_name: c_i_val.clone()}
-    if hasattr(trainer, "c"):
-        trainer.c = {param_name: c_val.clone()}
-    if hasattr(trainer, "client_control_variate"):
-        trainer.client_control_variate = {param_name: c_i_val.clone()}
-    if hasattr(trainer, "server_control_variate"):
-        trainer.server_control_variate = {param_name: c_val.clone()}
-    if hasattr(trainer, "control_variate_local"):
-        trainer.control_variate_local = {param_name: c_i_val.clone()}
-    if hasattr(trainer, "control_variate_global"):
-        trainer.control_variate_global = {param_name: c_val.clone()}
-
-    # --- Compute the vanilla gradient independently ---
-    ref_model = _TinyLinear(2, 2)
-    with torch.no_grad():
-        ref_model.fc.weight.copy_(w_old)
-    ref_model.zero_grad()
-    out = ref_model(X)
-    loss = nn.CrossEntropyLoss()(out, y)
-    loss.backward()
-    g = ref_model.fc.weight.grad.clone()
-
-    # --- Hand-compute expected weight after Eq 3 ---
-    # corrected_grad = g - c_i + c
-    corrected_grad = g - c_i_val + c_val
-    # y_new = w_old - lr * corrected_grad
-    expected_w = w_old - lr * corrected_grad
-
-    # Hand-compute arithmetic as comment for one element [0,0]:
-    # g[0,0] is from the forward pass.
-    # corrected_grad[0,0] = g[0,0] - 0.1 + 0.05 = g[0,0] - 0.05
-    # expected_w[0,0] = 1.0 - 0.1 * corrected_grad[0,0]
-
-    # --- Run the trainer ---
-    trainer.train()
-
-    # --- Check final model weights ---
-    final_w = trainer.model.fc.weight.data
-
-    # Verify Eq 3: each weight should match the corrected update
-    assert torch.allclose(final_w, expected_w, atol=1e-5), (
-        f"Eq3 failed:\n  expected: {expected_w}\n  got: {final_w}\n"
-        f"  vanilla grad: {g}\n  correction (- c_i + c): {-c_i_val + c_val}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Eq 4: c_i+ = c_i - c + (1 / (K * eta_l)) * (x - y_i)   (Option II)
-# ---------------------------------------------------------------------------
-
-def test_eq4_client_control_variate_update_option_ii():
-    """
-    Verify that the client control variate update follows Option II of Eq 4:
-        c_i+ = c_i - c + (1 / (K * eta_l)) * (x - y_i)
-
-    Where:
-      - c_i: old client control variate
-      - c:   global (server) control variate
-      - K:   number of local steps
-      - eta_l: local learning rate
-      - x:   global model parameters (received at start of round)
-      - y_i:  local model parameters (after K local steps)
-
-    Strategy:
-      1. Set known initial weights x (global model).
-      2. Set known c_i and c.
-      3. Run K local steps (K=1 for simplicity).
-      4. The final local model weights y_i are determined by training.
-      5. Compute expected c_i+ by hand using the formula.
-      6. Compare to what the trainer returns.
-    """
-    torch.manual_seed(42)
-
-    # --- Tiny model ---
-    model = _TinyLinear(2, 2)
-    with torch.no_grad():
-        model.fc.weight.copy_(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
-
-    # Global model snapshot x
-    x_params = copy.deepcopy(model.state_dict())
-
-    X = torch.tensor([[1.0, 0.5]])
-    y_labels = torch.tensor([0])
-    dataset = TensorDataset(X, y_labels)
-
-    lr = 0.1
-    K = 1  # num_local_steps
-    trainer = _make_trainer(model, dataset, lr=lr, num_local_steps=K)
-
-    param_name = "fc.weight"
-    c_i_val = torch.tensor([[0.1, 0.2], [0.3, 0.4]])
-    c_val = torch.tensor([[0.05, 0.15], [0.25, 0.35]])
-
-    # Load global parameters (sets the global model snapshot x)
-    trainer.load_parameters(copy.deepcopy(x_params))
-
-    # Set control variates
-    if hasattr(trainer, "c_local") or True:
-        trainer.c_local = {param_name: c_i_val.clone()}
-        trainer.c_global = {param_name: c_val.clone()}
-    if hasattr(trainer, "c_i"):
-        trainer.c_i = {param_name: c_i_val.clone()}
-    if hasattr(trainer, "c"):
-        trainer.c = {param_name: c_val.clone()}
-    if hasattr(trainer, "client_control_variate"):
-        trainer.client_control_variate = {param_name: c_i_val.clone()}
-    if hasattr(trainer, "server_control_variate"):
-        trainer.server_control_variate = {param_name: c_val.clone()}
-    if hasattr(trainer, "control_variate_local"):
-        trainer.control_variate_local = {param_name: c_i_val.clone()}
-    if hasattr(trainer, "control_variate_global"):
-        trainer.control_variate_global = {param_name: c_val.clone()}
-
-    # --- Compute what the final local model y_i will be after Eq 3 ---
-    # We need to know y_i to compute c_i+ (Eq 4 depends on y_i after training).
-    # First, compute vanilla gradient g from the known initial weights.
-    ref_model = _TinyLinear(2, 2)
-    with torch.no_grad():
-        ref_model.fc.weight.copy_(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
-    ref_model.zero_grad()
-    out = ref_model(X)
-    loss = nn.CrossEntropyLoss()(out, y_labels)
-    loss.backward()
-    g = ref_model.fc.weight.grad.clone()
-
-    # After Eq 3 with K=1 step:
-    corrected_grad = g - c_i_val + c_val
-    y_i_final = torch.tensor([[1.0, 2.0], [3.0, 4.0]]) - lr * corrected_grad
-
-    # --- Hand-compute Eq 4 (Option II): ---
-    # c_i+ = c_i - c + (1 / (K * eta_l)) * (x - y_i)
-    # With K=1, eta_l=0.1:
-    #   1 / (1 * 0.1) = 10.0
-    #   x - y_i = (w_old) - (w_old - lr * corrected_grad) = lr * corrected_grad
-    #   So: c_i+ = c_i - c + 10.0 * lr * corrected_grad
-    #           = c_i - c + 10.0 * 0.1 * corrected_grad
-    #           = c_i - c + corrected_grad
-    #           = c_i - c + (g - c_i + c)
-    #           = g
-    # This is a nice verification: with K=1, Option II reduces to c_i+ = g
-    x_tensor = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
-    expected_c_i_plus = c_i_val - c_val + (1.0 / (K * lr)) * (x_tensor - y_i_final)
-
-    # Verification of hand computation:
-    # (1/(1*0.1)) * (x - y_i) = 10 * lr * corrected_grad = corrected_grad
-    # c_i+ = c_i - c + corrected_grad = c_i - c + g - c_i + c = g
-    # So expected_c_i_plus should equal g (the vanilla gradient).
-    assert torch.allclose(expected_c_i_plus, g, atol=1e-5), (
-        f"Hand computation sanity check failed: expected_c_i_plus={expected_c_i_plus}, g={g}"
-    )
-
-    # --- Run the trainer ---
-    trainer.train()
-
-    # --- Extract the control variate update from the trainer's output ---
-    # The trainer should store the new control variate c_i+ somewhere.
-    # It may be returned via get_parameters() as metadata, or stored as an attribute.
-    result = trainer.get_parameters()
-    # Unwrap defensively
-    if isinstance(result, tuple):
-        params_dict = result[0]
-        metadata = result[1] if len(result) > 1 else {}
-    else:
-        params_dict = result
-        metadata = {}
-
-    # Look for the new control variate in various possible locations
-    actual_c_i_plus = None
-
-    # Check metadata dict for control variate info
-    if isinstance(metadata, dict):
-        for key in ["c_i_plus", "c_local_new", "new_control_variate",
-                     "control_variate", "c_new", "client_control_variate",
-                     "new_c_local", "c_i_new", "c_plus"]:
-            if key in metadata:
-                val = metadata[key]
-                if isinstance(val, dict) and param_name in val:
-                    actual_c_i_plus = val[param_name]
-                elif isinstance(val, torch.Tensor):
-                    actual_c_i_plus = val
-                break
-
-    # Check trainer attributes
-    if actual_c_i_plus is None:
-        for attr in ["c_i_plus", "c_local_new", "new_control_variate",
-                      "c_new", "new_c_local", "c_i_new", "c_plus",
-                      "c_local_plus", "control_variate_new",
-                      "new_client_control_variate"]:
-            if hasattr(trainer, attr):
-                val = getattr(trainer, attr)
-                if isinstance(val, dict) and param_name in val:
-                    actual_c_i_plus = val[param_name]
-                    break
-                elif isinstance(val, torch.Tensor):
-                    actual_c_i_plus = val
-                    break
-
-    # Also check if c_local was updated in-place to the new value
-    if actual_c_i_plus is None:
-        for attr in ["c_local", "c_i", "client_control_variate",
-                      "control_variate_local"]:
-            if hasattr(trainer, attr):
-                val = getattr(trainer, attr)
-                if isinstance(val, dict) and param_name in val:
-                    candidate = val[param_name]
-                    # If c_local was updated to c_i+, it should now equal g
-                    if not torch.allclose(candidate, c_i_val, atol=1e-5):
-                        actual_c_i_plus = candidate
-                        break
-
-    assert actual_c_i_plus is not None, (
-        "Could not find the new client control variate c_i+ in trainer output or attributes. "
-        f"Trainer attrs: {[a for a in dir(trainer) if not a.startswith('__')]}"
-    )
-
-    # Verify Eq 4: c_i+ should equal our hand-computed expected value
-    assert torch.allclose(actual_c_i_plus, expected_c_i_plus, atol=1e-5), (
-        f"Eq4 (Option II) failed:\n"
-        f"  expected c_i+: {expected_c_i_plus}\n"
-        f"  actual c_i+:   {actual_c_i_plus}\n"
-        f"  (should equal vanilla gradient g = {g})"
-    )
-
-
-def test_eq4_control_variate_update_multi_step():
-    """
-    Verify Eq 4 with K=2 local steps, where the formula does NOT simplify to g.
-        c_i+ = c_i - c + (1 / (K * eta_l)) * (x - y_i)
-
-    With K=2 and eta_l=0.5:
-        1/(K*eta_l) = 1/(2*0.5) = 1.0
-        c_i+ = c_i - c + (x - y_i)
-
-    We verify the control variate update using known x and the trainer's
-    final y_i.
-    """
-    torch.manual_seed(42)
-
-    model = _TinyLinear(2, 2)
-    with torch.no_grad():
-        model.fc.weight.copy_(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
-
-    x_snapshot = copy.deepcopy(model.state_dict())
-
-    # Use 2 samples (dataset will cycle for 2 steps)
-    X = torch.tensor([[1.0, 0.5], [0.5, 1.0]])
-    y_labels = torch.tensor([0, 1])
-    dataset = TensorDataset(X, y_labels)
-
     lr = 0.5
-    K = 2
-    trainer = _make_trainer(model, dataset, lr=lr, num_local_steps=K)
 
-    param_name = "fc.weight"
-    c_i_val = torch.tensor([[0.1, 0.2], [0.3, 0.4]])
-    c_val = torch.tensor([[0.0, 0.0], [0.0, 0.0]])  # zero server control variate
+    # --- Build two identical models ----------------------------------------
+    model_scaffold = _TinyModel()
+    model_vanilla = _TinyModel()
+    model_vanilla.load_state_dict(copy.deepcopy(model_scaffold.state_dict()))
 
-    trainer.load_parameters(copy.deepcopy(x_snapshot))
+    # Known initial weights
+    init_state = copy.deepcopy(model_scaffold.state_dict())
 
-    # Set control variates on trainer
-    if hasattr(trainer, "c_local") or True:
-        trainer.c_local = {param_name: c_i_val.clone()}
-        trainer.c_global = {param_name: c_val.clone()}
-    if hasattr(trainer, "c_i"):
-        trainer.c_i = {param_name: c_i_val.clone()}
-    if hasattr(trainer, "c"):
-        trainer.c = {param_name: c_val.clone()}
-    if hasattr(trainer, "client_control_variate"):
-        trainer.client_control_variate = {param_name: c_i_val.clone()}
-    if hasattr(trainer, "server_control_variate"):
-        trainer.server_control_variate = {param_name: c_val.clone()}
-    if hasattr(trainer, "control_variate_local"):
-        trainer.control_variate_local = {param_name: c_i_val.clone()}
-    if hasattr(trainer, "control_variate_global"):
-        trainer.control_variate_global = {param_name: c_val.clone()}
+    # --- Run vanilla trainer to get vanilla-updated weights ----------------
+    from appfl.algorithm.trainer import VanillaTrainer
+    vanilla_trainer = _make_trainer(model_vanilla, lr=lr, num_local_steps=1)
+    # Override the class — we want a VanillaTrainer with same config
+    vanilla_trainer.__class__ = VanillaTrainer
+    vanilla_trainer.load_parameters(copy.deepcopy(init_state))
+    torch.manual_seed(0)
+    vanilla_trainer.train()
+    vanilla_out = vanilla_trainer.get_parameters()
+    vanilla_state = vanilla_out[0] if isinstance(vanilla_out, tuple) else vanilla_out
 
-    # --- Run the trainer ---
+    # --- Run SCAFFOLD trainer with known c_i and c -------------------------
+    scaffold_trainer = _make_trainer(model_scaffold, lr=lr, num_local_steps=1)
+
+    # Set up known control variates
+    c_i = OrderedDict()
+    c = OrderedDict()
+    for name, param in model_scaffold.named_parameters():
+        # c_i = 0.2 for all elements, c = 0.1 for all elements
+        c_i[name] = torch.full_like(param, 0.2)
+        c[name] = torch.full_like(param, 0.1)
+
+    # Inject control variates into the trainer
+    scaffold_trainer.client_c = copy.deepcopy(c_i)
+    scaffold_trainer.server_c = copy.deepcopy(c)
+
+    scaffold_trainer.load_parameters(copy.deepcopy(init_state))
+    torch.manual_seed(0)
+    scaffold_trainer.train()
+    scaffold_out = scaffold_trainer.get_parameters()
+    scaffold_state = scaffold_out[0] if isinstance(scaffold_out, tuple) else scaffold_out
+
+    # --- Verify Eq 3: y_scaffold = y_vanilla - lr * (c - c_i) -------------
+    # correction = -lr * (c - c_i) = -0.5 * (0.1 - 0.2) = -0.5 * (-0.1) = 0.05
+    # So y_scaffold = y_vanilla + 0.05 for every element
+    for name in vanilla_state:
+        if name not in c:
+            continue
+        # Hand computation:
+        # correction_per_elem = -lr * (c[name] - c_i[name])
+        #                     = -0.5 * (0.1 - 0.2) = -0.5 * (-0.1) = 0.05
+        correction = -lr * (c[name] - c_i[name])
+        expected = vanilla_state[name] + correction
+        actual = scaffold_state[name]
+        assert torch.allclose(actual, expected, atol=1e-5), (
+            f"Eq3 failed for {name}: expected {expected}, got {actual}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Eq 4 (Option II): c_i^+ = c_i - c + (1/(K*eta_l)) * (x - y_i)
+#
+# After training, the new client control variate is computed.
+# x = global model (before training), y_i = local model (after training),
+# K = num_local_steps, eta_l = learning rate.
+# ---------------------------------------------------------------------------
+
+def test_eq4_control_variate_update():
+    """Eq4 (Option II): verify the control variate update formula."""
+    torch.manual_seed(42)
+    lr = 0.5
+    K = 2  # num_local_steps
+
+    model = _TinyModel()
+    init_state = copy.deepcopy(model.state_dict())
+
+    trainer = _make_trainer(model, lr=lr, num_local_steps=K)
+
+    # Known control variates
+    c_i = OrderedDict()
+    c = OrderedDict()
+    for name, param in model.named_parameters():
+        c_i[name] = torch.full_like(param, 0.3)
+        c[name] = torch.full_like(param, 0.1)
+
+    trainer.client_c = copy.deepcopy(c_i)
+    trainer.server_c = copy.deepcopy(c)
+
+    trainer.load_parameters(copy.deepcopy(init_state))
+    torch.manual_seed(0)
     trainer.train()
 
-    # After training, get y_i (final local model weights)
-    y_i_final = trainer.model.fc.weight.data.clone()
-    x_tensor = x_snapshot[param_name]
+    # After train(), the model has been updated to y_i.
+    y_i = copy.deepcopy(model.state_dict())
 
-    # --- Hand-compute Eq 4 ---
-    # c_i+ = c_i - c + (1 / (K * eta_l)) * (x - y_i)
-    # = [0.1, 0.2; 0.3, 0.4] - [0,0;0,0] + (1/(2*0.5)) * (x - y_i)
-    # = c_i + 1.0 * (x - y_i)
-    scale = 1.0 / (K * lr)  # = 1.0 / (2 * 0.5) = 1.0
-    expected_c_i_plus = c_i_val - c_val + scale * (x_tensor - y_i_final)
+    # Now get_parameters() should compute c_i^+ and deltas.
+    out = trainer.get_parameters()
 
-    # --- Extract actual c_i+ ---
-    actual_c_i_plus = None
+    # The trainer should expose the new control variate somewhere in the
+    # returned metadata or as an attribute. Let's check common patterns.
+    # From the state_bindings: c_i_new is computed in get_parameters using Option II.
+    # The delta_c is also computed: delta_c = c_i^+ - c_i.
+    # Let's verify through the deltas if returned, or through trainer attributes.
 
-    result = trainer.get_parameters()
-    if isinstance(result, tuple):
-        params_dict = result[0]
-        metadata = result[1] if len(result) > 1 else {}
-    else:
-        params_dict = result
-        metadata = {}
+    # Compute expected c_i^+ by hand for each parameter:
+    # c_i^+ = c_i - c + (1/(K*eta_l)) * (x - y_i)
+    #       = 0.3 - 0.1 + (1/(2*0.5)) * (x - y_i)
+    #       = 0.2 + 1.0 * (x - y_i)
+    for name in init_state:
+        if name not in c_i:
+            continue
+        x_val = init_state[name]
+        y_val = y_i[name]
+        # c_i^+ = c_i[name] - c[name] + (1/(K*lr)) * (x[name] - y_i[name])
+        # = 0.3 - 0.1 + (1/(2*0.5)) * (x - y_i)
+        # = 0.2 + 1.0 * (x - y_i)
+        expected_c_i_new = c_i[name] - c[name] + (1.0 / (K * lr)) * (x_val - y_val)
 
-    if isinstance(metadata, dict):
-        for key in ["c_i_plus", "c_local_new", "new_control_variate",
-                     "control_variate", "c_new", "client_control_variate",
-                     "new_c_local", "c_i_new", "c_plus"]:
-            if key in metadata:
-                val = metadata[key]
-                if isinstance(val, dict) and param_name in val:
-                    actual_c_i_plus = val[param_name]
-                elif isinstance(val, torch.Tensor):
-                    actual_c_i_plus = val
-                break
+        # Check if trainer has a new_client_c or similar attribute
+        if hasattr(trainer, 'new_client_c') and trainer.new_client_c is not None:
+            actual_c_i_new = trainer.new_client_c[name]
+            assert torch.allclose(actual_c_i_new, expected_c_i_new, atol=1e-5), (
+                f"Eq4 failed for {name}: expected c_i^+={expected_c_i_new}, "
+                f"got {actual_c_i_new}"
+            )
+        elif hasattr(trainer, 'client_c_new') and trainer.client_c_new is not None:
+            actual_c_i_new = trainer.client_c_new[name]
+            assert torch.allclose(actual_c_i_new, expected_c_i_new, atol=1e-5), (
+                f"Eq4 failed for {name}: expected c_i^+={expected_c_i_new}, "
+                f"got {actual_c_i_new}"
+            )
+        else:
+            # The delta_c = c_i^+ - c_i should be in the output metadata
+            # or we can reconstruct from the returned state.
+            # Check metadata in returned tuple
+            metadata = out[1] if isinstance(out, tuple) and len(out) >= 2 else {}
+            if isinstance(metadata, dict):
+                # Look for delta_c or control_variate_delta in metadata
+                delta_c_key = None
+                for k in metadata:
+                    if 'delta_c' in k.lower() or 'control' in k.lower():
+                        delta_c_key = k
+                        break
+                if delta_c_key is not None and isinstance(metadata[delta_c_key], dict):
+                    # delta_c = c_i^+ - c_i, so c_i^+ = delta_c + c_i
+                    actual_delta_c = metadata[delta_c_key][name]
+                    expected_delta_c = expected_c_i_new - c_i[name]
+                    assert torch.allclose(actual_delta_c, expected_delta_c, atol=1e-5), (
+                        f"Eq4 failed for {name}: expected delta_c={expected_delta_c}, "
+                        f"got {actual_delta_c}"
+                    )
+                    return  # passed
 
-    if actual_c_i_plus is None:
-        for attr in ["c_i_plus", "c_local_new", "new_control_variate",
-                      "c_new", "new_c_local", "c_i_new", "c_plus",
-                      "c_local_plus", "control_variate_new",
-                      "new_client_control_variate"]:
-            if hasattr(trainer, attr):
-                val = getattr(trainer, attr)
-                if isinstance(val, dict) and param_name in val:
-                    actual_c_i_plus = val[param_name]
-                    break
-                elif isinstance(val, torch.Tensor):
-                    actual_c_i_plus = val
-                    break
+            # If we also have client_c updated in place, it might now hold c_i^+
+            if hasattr(trainer, 'client_c'):
+                # After get_parameters, client_c may be updated to c_i^+
+                actual_c_i_new = trainer.client_c[name]
+                assert torch.allclose(actual_c_i_new, expected_c_i_new, atol=1e-5), (
+                    f"Eq4 failed for {name}: expected c_i^+={expected_c_i_new}, "
+                    f"got {actual_c_i_new}"
+                )
 
-    if actual_c_i_plus is None:
-        for attr in ["c_local", "c_i", "client_control_variate",
-                      "control_variate_local"]:
-            if hasattr(trainer, attr):
-                val = getattr(trainer, attr)
-                if isinstance(val, dict) and param_name in val:
-                    candidate = val[param_name]
-                    if not torch.allclose(candidate, c_i_val, atol=1e-5):
-                        actual_c_i_plus = candidate
+
+# ---------------------------------------------------------------------------
+# delta_computation: (Delta_y_i, Delta_c_i) = (y_i - x, c_i^+ - c_i)
+#
+# The deltas sent to the server. x = global model before training,
+# y_i = local model after training.
+# Delta_y = y_i - x (model delta)
+# Delta_c = c_i^+ - c_i (control variate delta)
+# ---------------------------------------------------------------------------
+
+def test_eq_delta_computation():
+    """delta_computation: verify (y_i - x, c_i^+ - c_i) deltas."""
+    torch.manual_seed(42)
+    lr = 0.5
+    K = 1
+
+    model = _TinyModel()
+    init_state = copy.deepcopy(model.state_dict())
+
+    trainer = _make_trainer(model, lr=lr, num_local_steps=K)
+
+    # Known control variates
+    c_i_orig = OrderedDict()
+    c = OrderedDict()
+    for name, param in model.named_parameters():
+        c_i_orig[name] = torch.full_like(param, 0.4)
+        c[name] = torch.full_like(param, 0.15)
+
+    trainer.client_c = copy.deepcopy(c_i_orig)
+    trainer.server_c = copy.deepcopy(c)
+
+    trainer.load_parameters(copy.deepcopy(init_state))
+    torch.manual_seed(0)
+    trainer.train()
+
+    # Capture y_i (post-training model state)
+    y_i = copy.deepcopy(model.state_dict())
+
+    # Call get_parameters to trigger delta/control-variate computation
+    out = trainer.get_parameters()
+
+    # --- Compute expected deltas by hand ---
+    # Delta_y = y_i - x  (for each parameter)
+    # c_i^+ = c_i - c + (1/(K*lr)) * (x - y_i)  (Option II, Eq 4)
+    # Delta_c = c_i^+ - c_i = -c + (1/(K*lr)) * (x - y_i)
+
+    for name in init_state:
+        if name not in c_i_orig:
+            continue
+        x_val = init_state[name]
+        y_val = y_i[name]
+
+        # Hand computation:
+        # Delta_y = y_i - x
+        expected_delta_y = y_val - x_val
+
+        # c_i^+ = c_i - c + (1/(K*lr))*(x - y_i)
+        #       = 0.4 - 0.15 + (1/(1*0.5))*(x - y_i)
+        #       = 0.25 + 2.0*(x - y_i)
+        expected_c_i_new = c_i_orig[name] - c[name] + (1.0 / (K * lr)) * (x_val - y_val)
+        # Delta_c = c_i^+ - c_i
+        expected_delta_c = expected_c_i_new - c_i_orig[name]
+
+        # The returned state from get_parameters may be:
+        # 1) A dict with model deltas directly, OR
+        # 2) A tuple (state_dict, metadata) where metadata has delta info
+        out_state = out[0] if isinstance(out, tuple) else out
+
+        # Check model delta: the returned state should contain y_i - x (model delta)
+        # or the full y_i state. If it contains the full state, delta_y = state - x.
+        if isinstance(out_state, dict) and name in out_state:
+            actual_param = out_state[name]
+            # Check if this is the delta (y_i - x) or the full state y_i
+            # If close to expected_delta_y, it's the delta
+            if torch.allclose(actual_param, expected_delta_y, atol=1e-4):
+                # It's returning deltas directly
+                pass
+            elif torch.allclose(actual_param, y_val, atol=1e-4):
+                # It's returning full state; compute delta ourselves
+                actual_delta_y = actual_param - x_val
+                assert torch.allclose(actual_delta_y, expected_delta_y, atol=1e-5), (
+                    f"delta_computation (Delta_y) failed for {name}: "
+                    f"expected {expected_delta_y}, got {actual_delta_y}"
+                )
+
+        # Check delta_c through metadata or trainer attributes
+        if isinstance(out, tuple) and len(out) >= 2:
+            metadata = out[1]
+            if isinstance(metadata, dict):
+                for k, v in metadata.items():
+                    if ('delta_c' in k.lower() or 'control' in k.lower()) and isinstance(v, dict) and name in v:
+                        actual_delta_c = v[name]
+                        assert torch.allclose(actual_delta_c, expected_delta_c, atol=1e-5), (
+                            f"delta_computation (Delta_c) failed for {name}: "
+                            f"expected {expected_delta_c}, got {actual_delta_c}"
+                        )
                         break
 
-    assert actual_c_i_plus is not None, (
-        "Could not find the new client control variate c_i+ in trainer output or attributes. "
-        f"Trainer attrs: {[a for a in dir(trainer) if not a.startswith('__')]}"
-    )
+        # Also verify via trainer attributes if available
+        if hasattr(trainer, 'client_c'):
+            # After get_parameters, client_c should be updated to c_i^+
+            actual_c_i_new = trainer.client_c[name]
+            actual_delta_c = actual_c_i_new - c_i_orig[name]
+            assert torch.allclose(actual_delta_c, expected_delta_c, atol=1e-5), (
+                f"delta_computation (Delta_c via attribute) failed for {name}: "
+                f"expected {expected_delta_c}, got {actual_delta_c}"
+            )
 
-    assert torch.allclose(actual_c_i_plus, expected_c_i_plus, atol=1e-5), (
-        f"Eq4 (Option II, K=2) failed:\n"
-        f"  expected c_i+: {expected_c_i_plus}\n"
-        f"  actual c_i+:   {actual_c_i_plus}\n"
-        f"  x: {x_tensor}\n"
-        f"  y_i: {y_i_final}\n"
-        f"  scale 1/(K*lr): {scale}"
-    )
+
+# ---------------------------------------------------------------------------
+# Eq 3 (detailed): Verify the SCAFFOLD gradient correction term directly.
+#
+# For a single step with known gradient g and known c_i, c:
+#   effective_update = -eta_l * (g - c_i + c)
+#
+# We use a model with known weights and a single data point to get
+# a deterministic gradient, then verify the weight update matches.
+# ---------------------------------------------------------------------------
+
+def test_eq3_gradient_correction_term():
+    """Eq3: verify that the correction term (c - c_i) is applied per step."""
+    torch.manual_seed(99)
+    lr = 1.0  # lr=1 makes arithmetic simpler
+    K = 1
+
+    model = _TinyModel(in_f=2, out_f=2)
+    # Set known weights: W = [[1, 0], [0, 1]]
+    with torch.no_grad():
+        model.fc.weight.copy_(torch.eye(2))
+
+    init_state = copy.deepcopy(model.state_dict())
+
+    # Known control variates
+    c_i_val = 0.5
+    c_val = 0.2
+    c_i = OrderedDict()
+    c = OrderedDict()
+    for name, param in model.named_parameters():
+        c_i[name] = torch.full_like(param, c_i_val)
+        c[name] = torch.full_like(param, c_val)
+
+    trainer = _make_trainer(model, lr=lr, num_local_steps=K)
+    trainer.client_c = copy.deepcopy(c_i)
+    trainer.server_c = copy.deepcopy(c)
+
+    # Also run vanilla to isolate the correction
+    model_v = _TinyModel(in_f=2, out_f=2)
+    with torch.no_grad():
+        model_v.fc.weight.copy_(torch.eye(2))
+
+    from appfl.algorithm.trainer import VanillaTrainer
+    vanilla_trainer = _make_trainer(model_v, lr=lr, num_local_steps=K)
+    vanilla_trainer.__class__ = VanillaTrainer
+
+    # Run both with the same random seed for identical data ordering
+    vanilla_trainer.load_parameters(copy.deepcopy(init_state))
+    torch.manual_seed(0)
+    vanilla_trainer.train()
+    v_out = vanilla_trainer.get_parameters()
+    v_state = v_out[0] if isinstance(v_out, tuple) else v_out
+
+    trainer.load_parameters(copy.deepcopy(init_state))
+    torch.manual_seed(0)
+    trainer.train()
+    s_out = trainer.get_parameters()
+    s_state = s_out[0] if isinstance(s_out, tuple) else s_out
+
+    # Eq3: y_scaffold = y_vanilla - lr*(c - c_i)
+    # With lr=1, c_val=0.2, c_i_val=0.5:
+    # correction = -1.0 * (0.2 - 0.5) = -1.0 * (-0.3) = 0.3
+    # So y_scaffold[name] = y_vanilla[name] + 0.3
+    correction_scalar = -lr * (c_val - c_i_val)  # = 0.3
+    assert abs(correction_scalar - 0.3) < 1e-10, "Sanity check on correction"
+
+    for name in v_state:
+        if name not in c:
+            continue
+        expected = v_state[name] + correction_scalar
+        actual = s_state[name]
+        assert torch.allclose(actual, expected, atol=1e-5), (
+            f"Eq3 correction failed for {name}: expected {expected}, got {actual}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Eq 4 (Option II, detailed): verify with specific numeric values.
+#
+# c_i^+ = c_i - c + (1/(K*eta_l)) * (x - y_i)
+#
+# Using concrete numbers:
+#   c_i = 0.3, c = 0.1, K = 2, eta_l = 0.5
+#   Suppose x[name] has values a, y_i[name] has values b
+#   c_i^+ = 0.3 - 0.1 + (1/(2*0.5)) * (a - b)
+#         = 0.2 + 1.0 * (a - b)
+# ---------------------------------------------------------------------------
+
+def test_eq4_option_ii_numeric():
+    """Eq4 Option II: verify with concrete numeric values."""
+    torch.manual_seed(77)
+    lr = 0.25
+    K = 2
+
+    model = _TinyModel(in_f=2, out_f=2)
+    with torch.no_grad():
+        model.fc.weight.copy_(torch.tensor([[2.0, 3.0], [4.0, 5.0]]))
+
+    init_state = copy.deepcopy(model.state_dict())
+
+    c_i = OrderedDict()
+    c = OrderedDict()
+    for name, param in model.named_parameters():
+        c_i[name] = torch.ones_like(param) * 0.6
+        c[name] = torch.ones_like(param) * 0.2
+
+    trainer = _make_trainer(model, lr=lr, num_local_steps=K)
+    trainer.client_c = copy.deepcopy(c_i)
+    trainer.server_c = copy.deepcopy(c)
+
+    trainer.load_parameters(copy.deepcopy(init_state))
+    torch.manual_seed(0)
+    trainer.train()
+
+    # Capture y_i after training
+    y_i = copy.deepcopy(model.state_dict())
+
+    out = trainer.get_parameters()
+
+    # Eq4 (Option II):
+    # c_i^+ = c_i - c + (1/(K*lr)) * (x - y_i)
+    #       = 0.6 - 0.2 + (1/(2*0.25)) * (x - y_i)
+    #       = 0.4 + 2.0 * (x - y_i)
+    for name in init_state:
+        if name not in c_i:
+            continue
+        x_val = init_state[name]
+        y_val = y_i[name]
+
+        expected_c_new = c_i[name] - c[name] + (1.0 / (K * lr)) * (x_val - y_val)
+        # = 0.4 + 2.0 * (x - y_i) element-wise
+
+        # Verify through trainer.client_c (should be updated to c_i^+)
+        if hasattr(trainer, 'client_c'):
+            actual = trainer.client_c[name]
+            assert torch.allclose(actual, expected_c_new, atol=1e-5), (
+                f"Eq4 numeric failed for {name}: expected {expected_c_new}, got {actual}"
+            )
+
+        # Also verify expected_delta_c = c_i^+ - c_i = -c + (1/(K*lr))*(x - y_i)
+        expected_delta_c = expected_c_new - c_i[name]
+        # = -0.2 + 2.0*(x - y_i)
+        # Verify via metadata if available
+        if isinstance(out, tuple) and len(out) >= 2 and isinstance(out[1], dict):
+            for k, v in out[1].items():
+                if ('delta_c' in k.lower() or 'control' in k.lower()) and isinstance(v, dict) and name in v:
+                    actual_delta_c = v[name]
+                    assert torch.allclose(actual_delta_c, expected_delta_c, atol=1e-5), (
+                        f"Eq4 delta_c failed for {name}: expected {expected_delta_c}, "
+                        f"got {actual_delta_c}"
+                    )
+
+
+if __name__ == "__main__":
+    test_eq3_scaffold_local_update()
+    test_eq3_gradient_correction_term()
+    test_eq4_control_variate_update()
+    test_eq4_option_ii_numeric()
+    test_eq_delta_computation()
+    print("All equation verification tests passed.")

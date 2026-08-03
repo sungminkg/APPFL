@@ -1,10 +1,15 @@
 """
-Serial simulation of FedLUAR (Layer Update Approximation and Recycling).
+Serial simulation of FedLUAR (Federated Layer-wise Update Approximation and Recycling).
 
-This runtime handles partial client participation by sampling `a` clients
-per round uniformly without replacement from the total population of N clients.
-SyncScheduler.num_clients is set to `a` (the active count) so that aggregation
-triggers after receiving exactly `a` submissions each round.
+This runtime handles partial client participation by sampling `clients_per_round`
+clients per round uniformly without replacement from the total population of N clients.
+SyncScheduler.num_clients is set to `clients_per_round` (the active count) so that
+aggregation triggers after receiving exactly that many submissions each round.
+
+The server aggregator's get_parameters() returns a (params, metadata) tuple containing
+the global model and the recycling_layer_indices. This metadata is forwarded to each
+active client's load_parameters() so clients know which layers to omit from their upload.
+After aggregation, the updated global model is distributed to ALL clients.
 """
 
 import random
@@ -17,16 +22,16 @@ def run_fedluar(
     server_config_path: str,
     client_config_path: str,
     num_clients: int = 10,
-    clients_per_round: int = 5,
+    clients_per_round: int = 10,
 ):
     """
-    Run FedLUAR in serial mode with partial participation.
+    Run FedLUAR in serial mode with (optional) partial participation.
 
     Args:
         server_config_path: Path to server YAML config.
         client_config_path: Path to base client YAML config.
         num_clients: Total number of clients (N).
-        clients_per_round: Number of active clients per round (a).
+        clients_per_round: Number of active clients per round (|S|).
     """
     # --- Server setup ---
     server_agent_config = OmegaConf.load(server_config_path)
@@ -57,7 +62,8 @@ def run_fedluar(
     for client_agent in client_agents:
         client_agent.load_config(client_config_from_server)
 
-    # Load initial global model from the server
+    # Load initial global model and recycling set metadata from the server
+    # get_parameters returns (params_dict, metadata_dict) for FedLUAR
     init_global_model = server_agent.get_parameters(serial_run=True)
     for client_agent in client_agents:
         client_agent.load_parameters(init_global_model)
@@ -73,20 +79,28 @@ def run_fedluar(
     all_client_indices = list(range(num_clients))
 
     while not server_agent.training_finished():
-        # Select active clients uniformly without replacement (alg2: A = Random_Choice([N], a))
+        # Sample active clients uniformly without replacement
         active_indices = random.sample(all_client_indices, clients_per_round)
         active_clients = [client_agents[i] for i in active_indices]
+
+        # Get global model + recycling set metadata from server
+        global_params_and_meta = server_agent.get_parameters(serial_run=True)
+
+        # Distribute to active clients (tuple with recycling_layer_indices)
+        for client_agent in active_clients:
+            client_agent.load_parameters(global_params_and_meta)
 
         new_global_models = []
         for client_agent in active_clients:
             # Client local training
             client_agent.train()
             local_model = client_agent.get_parameters()
+            # FedLUAR trainer returns a partial update dict (no tuple)
             if isinstance(local_model, tuple):
                 local_model, metadata = local_model[0], local_model[1]
             else:
                 metadata = {}
-            # "Send" local model to server
+            # "Send" partial local update (delta) to server
             new_global_model_future = server_agent.global_update(
                 client_id=client_agent.get_id(),
                 local_model=local_model,
@@ -95,11 +109,11 @@ def run_fedluar(
             )
             new_global_models.append(new_global_model_future)
 
-        # Distribute the new global model (with recycling set) to ALL clients
+        # Distribute the updated global model + recycling set to ALL clients
         # so that all clients have updated parameters for next round
-        global_result = new_global_models[0].result()
+        updated_global = server_agent.get_parameters(serial_run=True)
         for client_agent in client_agents:
-            client_agent.load_parameters(global_result)
+            client_agent.load_parameters(updated_global)
 
 
 if __name__ == "__main__":
@@ -115,7 +129,7 @@ if __name__ == "__main__":
         default="./resources/configs/mnist/client_1.yaml",
     )
     argparser.add_argument("--num_clients", type=int, default=10)
-    argparser.add_argument("--clients_per_round", type=int, default=5)
+    argparser.add_argument("--clients_per_round", type=int, default=10)
     args = argparser.parse_args()
 
     run_fedluar(

@@ -36,8 +36,8 @@ __all__ = [
     "FedCompassAggregator",
     "IIADMMAggregator",
     "ICEADMMAggregator",
-    "FedLUARAggregator",
     "FedSBAggregator",
     "DIMATaggregator",
+    "FedLUARAggregator",
     "SCAFFOLDAggregator",
 ]

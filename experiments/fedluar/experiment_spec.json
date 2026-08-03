@@ -1,31 +1,27 @@
 {
   "easiest_experiment": {
-    "dataset": "FEMNIST",
-    "dataset_classes": 62,
+    "dataset": "CIFAR-10",
+    "dataset_classes": 10,
     "dataset_partition_source": "Dirichlet",
-    "model": "CNN",
+    "model": "ResNet20",
     "num_clients": 128,
-    "num_clients_source": "paper_reported",
     "client_population": 128,
     "clients_per_round": 32,
     "participation_fraction": 0.25,
     "num_rounds": 200,
-    "num_rounds_source": "paper_reported",
-    "local_steps": 20,
     "local_epochs": null,
+    "local_steps": 20,
     "steps_per_epoch": null,
-    "derived_local_steps": null,
-    "batch_size": 20,
+    "derived_local_steps": 20,
+    "batch_size": 32,
     "batch_size_source": "paper_reported",
-    "learning_rate": 0.01,
+    "learning_rate": 0.2,
     "learning_rate_source": "paper_reported",
-    "lr_schedule": "step_decay at epochs 100, 150",
+    "lr_schedule": "step_decay at rounds 100 and 150",
     "optimizer": "SGD",
     "momentum": 0.9,
     "weight_decay": 0.0001,
     "partition": "dirichlet_alpha_0.1",
-    "accuracy_unit": "percentage",
-    "source_accuracy_unit": "percentage",
     "metric": "test_accuracy",
     "metric_spec": {
       "id": "test_accuracy",
@@ -46,133 +42,102 @@
         "role": "secondary",
         "family": "cost",
         "direction": "lower_better",
-        "unit": "ratio_to_fedavg"
+        "unit": "ratio_to_fedavg",
+        "metric_basis": "Ratio of FedLUAR total uplink communication to FedAvg total uplink communication. Computed as (sum over layers of (number_of_aggregations_for_layer / total_rounds)) / L, normalized so FedAvg = 1.0. Only uplink (client\u2192server) is counted since FedLUAR reduces client uploads by skipping delta layers; downlink (server\u2192client) is unchanged (full model broadcast). This interpretation is consistent with the paper's method description and reported values (e.g. 0.17 for AG News would be unreachable if downlink were included)."
       }
     ],
     "metric_spec_id": "test_accuracy",
     "primary_metric": "test_accuracy",
     "metric_direction": "higher_better",
     "metric_unit": "percentage",
-    "target_value": null,
+    "accuracy_unit": "percentage",
+    "source_accuracy_unit": "percentage",
     "source_target_value": null,
+    "target_value": null,
     "target_metric": null,
-    "claimed_value": "73.17",
-    "local_epochs_source": "unresolved",
-    "delta": 2
+    "claimed_value": "60.15 \u00b1 0.7% at \u03b4=12 (comm=0.47), 61.27 \u00b1 0.7% at \u03b4=0 (FedAvg baseline)"
   },
   "sweep": {
-    "primary_variable": "method",
+    "primary_variable": "delta",
     "settings": [
       {
-        "method": "FedAvg",
-        "delta": null
+        "setting_name": "delta_0",
+        "delta": 0,
+        "description": "FedAvg baseline (no recycling)"
       },
       {
-        "method": "LBGM",
-        "delta": null
+        "setting_name": "delta_4",
+        "delta": 4,
+        "description": "4 layers recycled"
       },
       {
-        "method": "FedPAQ",
-        "delta": null
+        "setting_name": "delta_8",
+        "delta": 8,
+        "description": "8 layers recycled"
       },
       {
-        "method": "FedPara",
-        "delta": null
+        "setting_name": "delta_12",
+        "delta": 12,
+        "description": "12 layers recycled"
       },
       {
-        "method": "PruneFL",
-        "delta": null
-      },
-      {
-        "method": "FedDropoutAvg",
-        "delta": null
-      },
-      {
-        "method": "FedBAT",
-        "delta": null
-      },
-      {
-        "method": "FedLUAR",
-        "delta": 2
+        "setting_name": "delta_16",
+        "delta": 16,
+        "description": "16 layers recycled"
       }
     ],
-    "min_settings": 2,
-    "baseline_setting": {
-      "method": "FedAvg"
-    }
+    "min_settings": 5,
+    "baseline_setting": "delta_0"
   },
   "paper_numbers": {
-    "FedAvg": {
-      "proposed_value": 73.17,
-      "baseline_value": 71.01,
+    "delta_0": {
+      "proposed_value": 61.27,
+      "baseline_value": 61.27,
       "condition": {
-        "method": "FedLUAR",
-        "delta": 2,
-        "dataset": "FEMNIST",
-        "model": "CNN",
-        "dirichlet_alpha": 0.1,
-        "comm_cost_proposed": 0.18,
-        "comm_cost_baseline": 1.0
+        "delta": 0,
+        "comm_cost": 1.0
       },
-      "source": "Table 2"
+      "source": "Table 9"
     },
-    "vs_LBGM": {
-      "proposed_value": 73.17,
-      "baseline_value": 69.83,
+    "delta_4": {
+      "proposed_value": 61.25,
+      "baseline_value": 61.27,
       "condition": {
-        "method_baseline": "LBGM",
-        "comm_cost_baseline": 0.71
+        "delta": 4,
+        "comm_cost": 0.84
       },
-      "source": "Table 2"
+      "source": "Table 9"
     },
-    "vs_FedPAQ": {
-      "proposed_value": 73.17,
-      "baseline_value": 71.54,
+    "delta_8": {
+      "proposed_value": 60.92,
+      "baseline_value": 61.27,
       "condition": {
-        "method_baseline": "FedPAQ",
-        "comm_cost_baseline": 0.25
+        "delta": 8,
+        "comm_cost": 0.68
       },
-      "source": "Table 2"
+      "source": "Table 9"
     },
-    "vs_FedPara": {
-      "proposed_value": 73.17,
-      "baseline_value": 67.69,
+    "delta_12": {
+      "proposed_value": 60.15,
+      "baseline_value": 61.27,
       "condition": {
-        "method_baseline": "FedPara",
-        "comm_cost_baseline": 0.22
+        "delta": 12,
+        "comm_cost": 0.47
       },
-      "source": "Table 2"
+      "source": "Table 9"
     },
-    "vs_PruneFL": {
-      "proposed_value": 73.17,
-      "baseline_value": 69.42,
+    "delta_16": {
+      "proposed_value": 50.07,
+      "baseline_value": 61.27,
       "condition": {
-        "method_baseline": "PruneFL",
-        "comm_cost_baseline": 0.19
+        "delta": 16,
+        "comm_cost": 0.3
       },
-      "source": "Table 2"
-    },
-    "vs_FedDropoutAvg": {
-      "proposed_value": 73.17,
-      "baseline_value": 70.61,
-      "condition": {
-        "method_baseline": "FedDropoutAvg",
-        "comm_cost_baseline": 0.25
-      },
-      "source": "Table 2"
-    },
-    "vs_FedBAT": {
-      "proposed_value": 73.17,
-      "baseline_value": 68.27,
-      "condition": {
-        "method_baseline": "FedBAT",
-        "comm_cost_baseline": 0.5
-      },
-      "source": "Table 2"
+      "source": "Table 9"
     }
   },
-  "baseline_method": "FedAvg",
-  "degenerate_setting": "delta=0 reduces FedLUAR to vanilla FedAvg",
   "seed": 42,
-  "paper_deviations_notes": "The paper reports local steps tau=20 (not local epochs). Steps_per_epoch is unknown since the per-client dataset size under Dirichlet partitioning varies. Learning rate schedule uses step decay at epochs 100 and 150, with min and max learning rate both 0.01, suggesting a constant learning rate (decay factor unspecified). local_epochs is set to null as the paper only specifies local_steps=20."
+  "baseline_method": "FedAvg",
+  "degenerate_setting": "delta_0",
+  "paper_deviations_notes": "The paper specifies local training as \u03c4=20 local steps (not local epochs); steps_per_epoch is unknown since it depends on per-client partition size under Dirichlet(0.1), so local_epochs is set to null. The learning rate schedule uses step decay at rounds 100 and 150 out of 200 total rounds; the exact decay factor is not stated in the paper but standard step decay (divide by 10) is assumed based on common practice with ResNet training. The paper uses momentum 0.9 with mini-batch SGD. The comm_cost metric measures only uplink (client\u2192server) communication ratio relative to FedAvg, as FedLUAR only reduces client uploads; this is the most consistent interpretation since values like 0.17 for AG News would be unreachable if full downlink were also counted."
 }

@@ -1,24 +1,25 @@
 """
 L1 smoke test for SCAFFOLDTrainer.
-Verifies the component can be constructed and its hooks
-(load_parameters, train, get_parameters) run without crashing
+Verifies that the component can be constructed and each hook
+(load_parameters, train, get_parameters) runs without crashing
 on a tiny CPU fixture.
 """
 
 import torch
 import torch.nn as nn
 import numpy as np
-from collections import OrderedDict
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import TensorDataset
+
 from appfl.algorithm.trainer import SCAFFOLDTrainer
 
 
 # ---------------------------------------------------------------------------
-# Tiny fixtures
+# Tiny helpers
 # ---------------------------------------------------------------------------
 
 class _TinyModel(nn.Module):
+    """A 1-layer linear model for smoke testing."""
     def __init__(self):
         super().__init__()
         self.fc = nn.Linear(4, 3)
@@ -27,29 +28,38 @@ class _TinyModel(nn.Module):
         return self.fc(x)
 
 
-class _SimpleLogger:
-    """Minimal logger that satisfies the interface used by VanillaTrainer."""
+class _MinimalLogger:
+    """Minimal logger satisfying the APPFL trainer logger interface.
+    This is a pure side-effect stub (logging output) – not a framework
+    collaborator that participates in computation."""
     def log_title(self, title):
         pass
+
     def set_title(self, title):
         pass
+
     def log_content(self, content):
         pass
+
     def info(self, msg):
         pass
 
 
 def _make_metric():
-    """A real metric callable: accuracy."""
+    """Return a simple accuracy metric matching the APPFL trainer contract:
+    metric(y_true: np.ndarray, y_pred: np.ndarray) -> float"""
     def metric(y_true, y_pred):
-        if isinstance(y_pred, np.ndarray) and y_pred.ndim == 2:
-            y_pred = y_pred.argmax(axis=1)
-        return float((y_pred == y_true).astype(float).mean())
+        if y_pred.ndim > 1:
+            preds = y_pred.argmax(axis=1)
+        else:
+            preds = y_pred
+        return float((preds == y_true).mean())
     return metric
 
 
 def _make_train_configs():
-    return DictConfig({
+    """Minimal DictConfig that satisfies VanillaTrainer._sanity_check."""
+    return OmegaConf.create({
         "mode": "step",
         "num_local_steps": 2,
         "device": "cpu",
@@ -61,70 +71,71 @@ def _make_train_configs():
     })
 
 
-def _make_dataset():
-    torch.manual_seed(42)
-    X = torch.randn(8, 4)
-    y = torch.randint(0, 3, (8,))
-    return TensorDataset(X, y)
-
-
 # ---------------------------------------------------------------------------
 # Smoke tests
 # ---------------------------------------------------------------------------
 
 def test_scaffold_trainer_construct():
-    """SCAFFOLDTrainer can be constructed without error."""
+    """SCAFFOLDTrainer can be instantiated without error."""
+    torch.manual_seed(0)
     model = _TinyModel()
+    loss_fn = nn.CrossEntropyLoss()
+    dataset = TensorDataset(
+        torch.randn(8, 4),
+        torch.randint(0, 3, (8,)),
+    )
     trainer = SCAFFOLDTrainer(
         model=model,
-        loss_fn=nn.CrossEntropyLoss(),
+        loss_fn=loss_fn,
         metric=_make_metric(),
-        train_dataset=_make_dataset(),
-        val_dataset=None,
+        train_dataset=dataset,
         train_configs=_make_train_configs(),
-        logger=_SimpleLogger(),
+        logger=_MinimalLogger(),
     )
     assert trainer is not None
 
 
 def test_scaffold_trainer_load_parameters():
     """load_parameters runs without crashing."""
+    torch.manual_seed(0)
     model = _TinyModel()
+    loss_fn = nn.CrossEntropyLoss()
+    dataset = TensorDataset(
+        torch.randn(8, 4),
+        torch.randint(0, 3, (8,)),
+    )
     trainer = SCAFFOLDTrainer(
         model=model,
-        loss_fn=nn.CrossEntropyLoss(),
+        loss_fn=loss_fn,
         metric=_make_metric(),
-        train_dataset=_make_dataset(),
-        val_dataset=None,
+        train_dataset=dataset,
         train_configs=_make_train_configs(),
-        logger=_SimpleLogger(),
+        logger=_MinimalLogger(),
     )
-    # Build a parameter dict matching the model's state_dict keys
-    params = OrderedDict(
-        {k: v.clone() for k, v in model.state_dict().items()}
-    )
+    # Provide global model parameters (plain state dict)
+    params = {k: v.clone() for k, v in model.state_dict().items()}
     trainer.load_parameters(params)
 
 
 def test_scaffold_trainer_train():
-    """train() runs without crashing on a tiny dataset."""
+    """train() runs without crashing after load_parameters."""
     torch.manual_seed(0)
     model = _TinyModel()
+    loss_fn = nn.CrossEntropyLoss()
+    dataset = TensorDataset(
+        torch.randn(8, 4),
+        torch.randint(0, 3, (8,)),
+    )
     trainer = SCAFFOLDTrainer(
         model=model,
-        loss_fn=nn.CrossEntropyLoss(),
+        loss_fn=loss_fn,
         metric=_make_metric(),
-        train_dataset=_make_dataset(),
-        val_dataset=None,
+        train_dataset=dataset,
         train_configs=_make_train_configs(),
-        logger=_SimpleLogger(),
+        logger=_MinimalLogger(),
     )
-    # Load initial parameters (simulates server broadcast)
-    params = OrderedDict(
-        {k: v.clone() for k, v in model.state_dict().items()}
-    )
+    params = {k: v.clone() for k, v in model.state_dict().items()}
     trainer.load_parameters(params)
-    # Train
     trainer.train()
 
 
@@ -132,44 +143,53 @@ def test_scaffold_trainer_get_parameters():
     """get_parameters() returns a non-None result after training."""
     torch.manual_seed(0)
     model = _TinyModel()
+    loss_fn = nn.CrossEntropyLoss()
+    dataset = TensorDataset(
+        torch.randn(8, 4),
+        torch.randint(0, 3, (8,)),
+    )
     trainer = SCAFFOLDTrainer(
         model=model,
-        loss_fn=nn.CrossEntropyLoss(),
+        loss_fn=loss_fn,
         metric=_make_metric(),
-        train_dataset=_make_dataset(),
-        val_dataset=None,
+        train_dataset=dataset,
         train_configs=_make_train_configs(),
-        logger=_SimpleLogger(),
+        logger=_MinimalLogger(),
     )
-    params = OrderedDict(
-        {k: v.clone() for k, v in model.state_dict().items()}
-    )
+    params = {k: v.clone() for k, v in model.state_dict().items()}
     trainer.load_parameters(params)
     trainer.train()
-    out = trainer.get_parameters()
-    assert out is not None
+    result = trainer.get_parameters()
+    assert result is not None
 
 
 def test_scaffold_trainer_full_lifecycle():
-    """Full lifecycle: construct -> load_parameters -> train -> get_parameters,
-    simulating two consecutive rounds."""
+    """Full lifecycle: construct → load_parameters → train → get_parameters
+    for two consecutive rounds to exercise round state transitions."""
     torch.manual_seed(0)
     model = _TinyModel()
+    loss_fn = nn.CrossEntropyLoss()
+    dataset = TensorDataset(
+        torch.randn(8, 4),
+        torch.randint(0, 3, (8,)),
+    )
     trainer = SCAFFOLDTrainer(
         model=model,
-        loss_fn=nn.CrossEntropyLoss(),
+        loss_fn=loss_fn,
         metric=_make_metric(),
-        train_dataset=_make_dataset(),
-        val_dataset=None,
+        train_dataset=dataset,
         train_configs=_make_train_configs(),
-        logger=_SimpleLogger(),
+        logger=_MinimalLogger(),
     )
 
-    for round_num in range(2):
-        params = OrderedDict(
-            {k: v.clone() for k, v in model.state_dict().items()}
-        )
+    for round_idx in range(2):
+        params = {k: v.clone() for k, v in model.state_dict().items()}
         trainer.load_parameters(params)
         trainer.train()
-        out = trainer.get_parameters()
-        assert out is not None
+        result = trainer.get_parameters()
+        assert result is not None
+
+        # Defensively unwrap to verify model state is present
+        state = result[0] if isinstance(result, tuple) else result
+        assert isinstance(state, dict)
+        assert len(state) > 0
