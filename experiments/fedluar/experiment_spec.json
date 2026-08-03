@@ -1,0 +1,178 @@
+{
+  "easiest_experiment": {
+    "dataset": "FEMNIST",
+    "dataset_classes": 62,
+    "dataset_partition_source": "Dirichlet",
+    "model": "CNN",
+    "num_clients": 128,
+    "num_clients_source": "paper_reported",
+    "client_population": 128,
+    "clients_per_round": 32,
+    "participation_fraction": 0.25,
+    "num_rounds": 200,
+    "num_rounds_source": "paper_reported",
+    "local_steps": 20,
+    "local_epochs": null,
+    "steps_per_epoch": null,
+    "derived_local_steps": null,
+    "batch_size": 20,
+    "batch_size_source": "paper_reported",
+    "learning_rate": 0.01,
+    "learning_rate_source": "paper_reported",
+    "lr_schedule": "step_decay at epochs 100, 150",
+    "optimizer": "SGD",
+    "momentum": 0.9,
+    "weight_decay": 0.0001,
+    "partition": "dirichlet_alpha_0.1",
+    "accuracy_unit": "percentage",
+    "source_accuracy_unit": "percentage",
+    "metric": "test_accuracy",
+    "metric_spec": {
+      "id": "test_accuracy",
+      "family": "accuracy",
+      "direction": "higher_better",
+      "unit": "percentage"
+    },
+    "metric_specs": [
+      {
+        "id": "test_accuracy",
+        "role": "primary",
+        "family": "accuracy",
+        "direction": "higher_better",
+        "unit": "percentage"
+      },
+      {
+        "id": "comm_cost",
+        "role": "secondary",
+        "family": "cost",
+        "direction": "lower_better",
+        "unit": "ratio_to_fedavg"
+      }
+    ],
+    "metric_spec_id": "test_accuracy",
+    "primary_metric": "test_accuracy",
+    "metric_direction": "higher_better",
+    "metric_unit": "percentage",
+    "target_value": null,
+    "source_target_value": null,
+    "target_metric": null,
+    "claimed_value": "73.17",
+    "local_epochs_source": "unresolved",
+    "delta": 2
+  },
+  "sweep": {
+    "primary_variable": "method",
+    "settings": [
+      {
+        "method": "FedAvg",
+        "delta": null
+      },
+      {
+        "method": "LBGM",
+        "delta": null
+      },
+      {
+        "method": "FedPAQ",
+        "delta": null
+      },
+      {
+        "method": "FedPara",
+        "delta": null
+      },
+      {
+        "method": "PruneFL",
+        "delta": null
+      },
+      {
+        "method": "FedDropoutAvg",
+        "delta": null
+      },
+      {
+        "method": "FedBAT",
+        "delta": null
+      },
+      {
+        "method": "FedLUAR",
+        "delta": 2
+      }
+    ],
+    "min_settings": 2,
+    "baseline_setting": {
+      "method": "FedAvg"
+    }
+  },
+  "paper_numbers": {
+    "FedAvg": {
+      "proposed_value": 73.17,
+      "baseline_value": 71.01,
+      "condition": {
+        "method": "FedLUAR",
+        "delta": 2,
+        "dataset": "FEMNIST",
+        "model": "CNN",
+        "dirichlet_alpha": 0.1,
+        "comm_cost_proposed": 0.18,
+        "comm_cost_baseline": 1.0
+      },
+      "source": "Table 2"
+    },
+    "vs_LBGM": {
+      "proposed_value": 73.17,
+      "baseline_value": 69.83,
+      "condition": {
+        "method_baseline": "LBGM",
+        "comm_cost_baseline": 0.71
+      },
+      "source": "Table 2"
+    },
+    "vs_FedPAQ": {
+      "proposed_value": 73.17,
+      "baseline_value": 71.54,
+      "condition": {
+        "method_baseline": "FedPAQ",
+        "comm_cost_baseline": 0.25
+      },
+      "source": "Table 2"
+    },
+    "vs_FedPara": {
+      "proposed_value": 73.17,
+      "baseline_value": 67.69,
+      "condition": {
+        "method_baseline": "FedPara",
+        "comm_cost_baseline": 0.22
+      },
+      "source": "Table 2"
+    },
+    "vs_PruneFL": {
+      "proposed_value": 73.17,
+      "baseline_value": 69.42,
+      "condition": {
+        "method_baseline": "PruneFL",
+        "comm_cost_baseline": 0.19
+      },
+      "source": "Table 2"
+    },
+    "vs_FedDropoutAvg": {
+      "proposed_value": 73.17,
+      "baseline_value": 70.61,
+      "condition": {
+        "method_baseline": "FedDropoutAvg",
+        "comm_cost_baseline": 0.25
+      },
+      "source": "Table 2"
+    },
+    "vs_FedBAT": {
+      "proposed_value": 73.17,
+      "baseline_value": 68.27,
+      "condition": {
+        "method_baseline": "FedBAT",
+        "comm_cost_baseline": 0.5
+      },
+      "source": "Table 2"
+    }
+  },
+  "baseline_method": "FedAvg",
+  "degenerate_setting": "delta=0 reduces FedLUAR to vanilla FedAvg",
+  "seed": 42,
+  "paper_deviations_notes": "The paper reports local steps tau=20 (not local epochs). Steps_per_epoch is unknown since the per-client dataset size under Dirichlet partitioning varies. Learning rate schedule uses step decay at epochs 100 and 150, with min and max learning rate both 0.01, suggesting a constant learning rate (decay factor unspecified). local_epochs is set to null as the paper only specifies local_steps=20."
+}

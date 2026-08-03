@@ -4,6 +4,8 @@ from .fedprox_trainer import FedProxTrainer
 from .iiadmm_trainer import IIADMMTrainer
 from .iceadmm_trainer import ICEADMMTrainer
 from .llm_dummy_trainer import LLMDummyTrainer
+from .fedluar_trainer import FedLUARTrainer
+from .scaffold_trainer import SCAFFOLDTrainer
 
 try:
     from .monai_trainer import MonaiTrainer
@@ -34,6 +36,8 @@ __all__ = [
     "MonaiTrainer",
     "FedSBTrainer",
     "LLMDummyTrainer",
+    "FedLUARTrainer",
     "DIMATTrainer",
     "SklearnTrainer",
+    "SCAFFOLDTrainer",
 ]
