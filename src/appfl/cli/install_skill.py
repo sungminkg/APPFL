@@ -238,7 +238,6 @@ def _print_claude_instructions(path: Path, scope: str) -> None:
 
   {bold("Example prompts:")}
     {dim("/appfl  Set up an APPFL gRPC federation with 3 clients.")}
-    {dim("/appfl  Write a custom FedProx trainer for APPFL.")}
     {dim("/appfl  Configure APPFL with Globus Compute endpoints.")}
 
   {bold("Scope:")} {"This skill is available in the {bold('current project only')}." if is_local else f"This skill is available {bold('globally')} across all your projects."}
