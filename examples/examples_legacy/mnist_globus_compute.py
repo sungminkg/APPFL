@@ -35,7 +35,7 @@ parser.add_argument(
 # parser.add_argument("--server_config", type=str, default= "globus_compute/configs_server/mnist_fedadagrad.yaml")
 # parser.add_argument("--server_config", type=str, default= "globus_compute/configs_server/mnist_fedyogi.yaml")
 # parser.add_argument("--server_config", type=str, default= "globus_compute/configs_server/mnist_fedasync.yaml")
-# parser.add_argument("--server_config", type=str, default= "globus_compute/configs_server/mnist_fedbuffer.yaml")
+
 
 # parser.add_argument("--server_config", type=str, default= "globus_compute/configs_server/mnist_fedavg_step_optim.yaml")
 # parser.add_argument("--server_config", type=str, default= "globus_compute/configs_server/mnist_fedavgm_step_optim.yaml")
@@ -43,7 +43,7 @@ parser.add_argument(
 # parser.add_argument("--server_config", type=str, default= "globus_compute/configs_server/mnist_fedadagrad_step_optim.yaml")
 # parser.add_argument("--server_config", type=str, default= "globus_compute/configs_server/mnist_fedyogi_step_optim.yaml")
 # parser.add_argument("--server_config", type=str, default= "globus_compute/configs_server/mnist_fedasync_step_optim.yaml")
-# parser.add_argument("--server_config", type=str, default= "globus_compute/configs_server/mnist_fedbuffer_step_optim.yaml")
+
 # parser.add_argument("--server_config", type=str, default= "globus_compute/configs_server/mnist_fedcompass_step_optim.yaml")
 
 ## other arguments

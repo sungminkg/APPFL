@@ -25,7 +25,6 @@ from .legacy.server_fed_yogi import ServerFedYogi
 from .legacy.iceadmm import ICEADMMClient, ICEADMMServer
 from .legacy.iiadmm import IIADMMClient, IIADMMServer
 from .legacy.server_fed_asynchronous import ServerFedAsynchronous
-from .legacy.server_fed_buffer import ServerFedBuffer
 from .legacy.server_fed_compass import ServerFedCompass
 from .legacy.server_fed_compass_mom import ServerFedCompassMom
 from .legacy.server_fed_compass_nova import ServerFedCompassNova
@@ -57,7 +56,6 @@ __all__ = [
     "IIADMMClient",
     "IIADMMServer",
     "ServerFedAsynchronous",
-    "ServerFedBuffer",
     "ServerFedCompass",
     "ServerFedCompassMom",
     "ServerFedCompassNova",

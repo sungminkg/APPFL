@@ -47,7 +47,6 @@ def check_asynchronous(alg_name):
     """Check whether a given algorithm is an asynchronous FL algorithm."""
     async_list = [
         "ServerFedAsynchronous",
-        "ServerFedBuffer",
         "ServerFedCompass",
         "ServerFedCompassMom",
         "ServerFedCompassNova",

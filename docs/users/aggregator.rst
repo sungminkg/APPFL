@@ -52,7 +52,6 @@ All available aggregators are defined in the ``appfl.algorithm.aggregator`` modu
 - ``FedAdamAggregator``: [Synchronous] Federated Adam (FedAdam) aggregator
 - ``FedAdagradAggregator``: [Synchronous] Federated Adagrad (FedAdagrad) aggregator
 - ``FedAsyncAggregator``: [Asynchronous] Federated Asynchronous (FedAsync) aggregator
-- ``FedBuffAggregator``: [Asynchronous] Federated Buffered (FedBuff) aggregator
 - ``FedCompassAggregator``: [Asynchronous] FedCompass aggregator
 - ``ICEADMMAggregator``: [Synchronous] ICEADMM aggregator
 - ``IIADMMAggregator``: [Synchronous] IIADMM aggregator

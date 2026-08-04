@@ -1,6 +1,5 @@
 """Configuration for numerous asynchronous global update techniques:
 (1) ServerFedAsynchronous   : update the global model once receiving one local model with staleness factor applied
-(2) ServerFedBuffer:        : store gradients from clients in a buffer until K gradients are received
 """
 
 from dataclasses import dataclass
@@ -42,8 +41,7 @@ class FedAsync:
             ### Staleness factor
             "alpha": 0.9,
             "staleness_func": {"name": "constant", "args": {"a": 0.5, "b": 4}},
-            ### FedBuf: Buffer size
-            "K": 3,
+
             ### FedCompass
             "q_ratio": 0.2,
             "lambda_val": 1.5,

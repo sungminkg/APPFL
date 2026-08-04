@@ -61,7 +61,6 @@ parser.add_argument(
     default="ServerFedAsynchronous",
     choices=[
         "ServerFedAsynchronous",
-        "ServerFedBuffer",
         "ServerFedCompass",
         "ServerFedCompassMom",
     ],
@@ -153,9 +152,6 @@ parser.add_argument(
     "--b", type=int, default=4, help="Second parameter for Hinge staleness function"
 )
 parser.add_argument(
-    "--K", type=int, default=3, help="Buffer size for FedBuffer algorithm"
-)
-parser.add_argument(
     "--val_range",
     type=int,
     default=1,
@@ -229,7 +225,6 @@ def main():
     cfg.fed.args.clip_norm = args.clip_norm
 
     ## fed async/fed buffer
-    cfg.fed.args.K = args.K
     cfg.fed.args.alpha = args.alpha
     cfg.fed.args.gradient_based = args.gradient_based.lower() == "true"
     cfg.fed.args.staleness_func.name = args.staleness_func
