@@ -3,6 +3,7 @@ from .vanilla_trainer import VanillaTrainer
 from .fedprox_trainer import FedProxTrainer
 from .iiadmm_trainer import IIADMMTrainer
 from .iceadmm_trainer import ICEADMMTrainer
+from .fedbuff_trainer import FedBuffTrainer  # noqa: F401
 from .llm_dummy_trainer import LLMDummyTrainer
 
 try:
@@ -31,6 +32,7 @@ __all__ = [
     "FedProxTrainer",
     "IIADMMTrainer",
     "ICEADMMTrainer",
+    "FedBuffTrainer",
     "MonaiTrainer",
     "FedSBTrainer",
     "LLMDummyTrainer",

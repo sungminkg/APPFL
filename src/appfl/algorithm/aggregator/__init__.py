@@ -7,6 +7,7 @@ from .fedadagrad_aggregator import FedAdagradAggregator
 from .fedasync_aggregator import FedAsyncAggregator
 from .fedqueue_aggregator import FedQueueAggregator
 from .fedcompass_aggregator import FedCompassAggregator
+from .fedbuff_aggregator import FedBuffAggregator  # noqa: F401
 from .iiadmm_aggregator import IIADMMAggregator
 from .iceadmm_aggregator import ICEADMMAggregator
 
@@ -30,6 +31,7 @@ __all__ = [
     "FedAsyncAggregator",
     "FedQueueAggregator",
     "FedCompassAggregator",
+    "FedBuffAggregator",
     "IIADMMAggregator",
     "ICEADMMAggregator",
     "FedSBAggregator",
