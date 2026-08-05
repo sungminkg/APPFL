@@ -1,5 +1,6 @@
 from .base_aggregator import BaseAggregator
 from .fedavg_aggregator import FedAvgAggregator
+from .fedprox_aggregator import FedProxAggregator
 from .fedavgm_aggregator import FedAvgMAggregator
 from .fedadam_aggregator import FedAdamAggregator
 from .fedyogi_aggregator import FedYogiAggregator
@@ -36,4 +37,5 @@ __all__ = [
     "ICEADMMAggregator",
     "FedSBAggregator",
     "DIMATaggregator",
+    "FedProxAggregator",
 ]

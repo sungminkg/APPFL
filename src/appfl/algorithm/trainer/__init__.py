@@ -1,5 +1,6 @@
 from .base_trainer import BaseTrainer
 from .vanilla_trainer import VanillaTrainer
+from .fedprox_trainer import FedProxTrainer
 from .iiadmm_trainer import IIADMMTrainer
 from .iceadmm_trainer import ICEADMMTrainer
 from .llm_dummy_trainer import LLMDummyTrainer
@@ -34,4 +35,5 @@ __all__ = [
     "LLMDummyTrainer",
     "DIMATTrainer",
     "SklearnTrainer",
+    "FedProxTrainer",
 ]
