@@ -1,0 +1,34 @@
+# FedBuff client configuration for APPFL framework
+
+client_id: "client_0"
+
+train_configs:
+  trainer: "VanillaTrainer"
+  mode: "epoch"
+  num_local_epochs: 1
+  optim: "SGD"
+  optim_args:
+    lr: 0.01
+  train_batch_size: 32
+  device: "cpu"
+  do_validation: false
+  do_pre_validation: false
+  logging_output_dirname: "./output"
+  logging_output_filename: "client_result"
+  loss_fn: "CrossEntropyLoss"
+  send_gradient: false
+
+model_configs:
+  model_path: "model.py"
+  model_name: "get_cifar10_model"
+  seed: 42
+
+data_configs:
+  dataset_path: "dataset.py"
+  dataset_name: "get_cifar10"
+  dataset_kwargs:
+    client_id: 0
+    num_clients: 10
+    alpha: 0.1
+    data_dir: "./data/cifar10"
+    seed: 0

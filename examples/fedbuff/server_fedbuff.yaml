@@ -1,0 +1,50 @@
+# FedBuff server configuration for APPFL framework
+# Reproduces Nguyen et al., "Federated Learning with Buffered Asynchronous
+# Aggregation", AISTATS 2022
+
+client_configs:
+  train_configs:
+    trainer: "VanillaTrainer"
+    mode: "epoch"
+    num_local_epochs: 1
+    optim: "SGD"
+    optim_args:
+      lr: 0.01
+    train_batch_size: 32
+    device: "cpu"
+    do_validation: false
+    do_pre_validation: false
+    loss_fn: "CrossEntropyLoss"
+    send_gradient: false
+  model_configs:
+    model_path: "model.py"
+    model_name: "get_cifar10_model"
+    seed: 42
+
+server_configs:
+  num_clients: 10
+  num_global_epochs: 100
+
+  scheduler: "AsyncScheduler"
+  scheduler_kwargs: {}
+
+  aggregator: "FedBuffAggregator"
+  aggregator_kwargs:
+    buffer_size_K: 10
+    staleness_alpha: 0.5
+    server_momentum_param_1: 0.0
+    server_lr: 1.0
+    gradient_based: false
+
+  device: "cpu"
+  logging_output_dirname: "./output"
+  logging_output_filename: "fedbuff_result"
+
+  val_data_configs:
+    dataset_path: "val_dataset.py"
+    dataset_name: "get_val_dataset"
+    dataset_kwargs:
+      data_dir: "./data/cifar10"
+      seed: 0
+    batch_size: 128
+    shuffle: false
