@@ -1,0 +1,27 @@
+# FedProx client config — Synthetic(1,1) dataset
+
+client_id: "Client1"
+
+train_configs:
+  device: "cpu"
+  logging_output_dirname: "./output/synthetic_1_1_fedprox"
+  logging_output_filename: "result"
+
+data_configs:
+  dataset_path: "./resources/dataset/synthetic_dataset.py"
+  dataset_name: "get_synthetic"
+  dataset_kwargs:
+    num_clients: 30
+    client_id: 0
+    alpha: 1.0
+    beta: 1.0
+    iid: false
+    seed: 42
+    input_dim: 60
+    num_classes: 10
+
+comm_configs:
+  grpc_configs:
+    server_uri: localhost:50051
+    max_message_size: 1048576
+    use_ssl: False

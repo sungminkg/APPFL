@@ -1,0 +1,64 @@
+# FedProx server config — Synthetic(1,1) dataset
+# Corresponds to Figure 1 / Figure 2 experiments from the FedProx paper
+
+client_configs:
+  train_configs:
+    # FedProx trainer with proximal term
+    trainer: "FedProxTrainer"
+    trainer_path: "./resources/trainer/fedprox_trainer.py"
+    mode: "epoch"
+    num_local_epochs: 20
+    optim: "SGD"
+    optim_args:
+      lr: 0.01
+    # Proximal term coefficient (mu)
+    mu: 1.0
+    # Loss
+    loss_fn_path: "./resources/loss/celoss.py"
+    loss_fn_name: "CELoss"
+    # Metric
+    do_validation: True
+    do_pre_validation: False
+    metric_path: "./resources/metric/acc.py"
+    metric_name: "accuracy"
+    # Differential privacy
+    use_dp: False
+    # Gradient clipping
+    clip_grad: False
+    clip_value: 1
+    clip_norm: 1
+    # Data loader
+    train_batch_size: 10
+    val_batch_size: 64
+    train_data_shuffle: True
+    val_data_shuffle: False
+
+  model_configs:
+    model_path: "./resources/model/fedprox_models.py"
+    model_name: "LogisticRegression"
+    model_kwargs:
+      input_dim: 60
+      num_classes: 10
+    seed: 42
+
+  comm_configs:
+    compressor_configs:
+      enable_compression: False
+
+server_configs:
+  num_clients: 30
+  scheduler: "SyncScheduler"
+  scheduler_kwargs:
+    same_init_model: True
+  aggregator: "FedAvgAggregator"
+  aggregator_kwargs:
+    client_weights_mode: "sample_size"
+  device: "cpu"
+  num_global_epochs: 200
+  logging_output_dirname: "./output/synthetic_1_1_fedprox"
+  logging_output_filename: "result"
+  comm_configs:
+    grpc_configs:
+      server_uri: localhost:50051
+      max_message_size: 1048576
+      use_ssl: False

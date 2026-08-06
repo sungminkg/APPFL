@@ -1,0 +1,23 @@
+# FedProx client config — MNIST dataset
+
+client_id: "Client1"
+
+train_configs:
+  device: "cpu"
+  logging_output_dirname: "./output/mnist_fedprox"
+  logging_output_filename: "result"
+
+data_configs:
+  dataset_path: "./resources/dataset/mnist_dataset.py"
+  dataset_name: "get_mnist"
+  dataset_kwargs:
+    num_clients: 10
+    client_id: 0
+    classes_per_client: 2
+    seed: 42
+
+comm_configs:
+  grpc_configs:
+    server_uri: localhost:50051
+    max_message_size: 1048576
+    use_ssl: False
