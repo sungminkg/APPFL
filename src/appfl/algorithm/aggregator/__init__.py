@@ -5,6 +5,7 @@ from .fedadam_aggregator import FedAdamAggregator
 from .fedyogi_aggregator import FedYogiAggregator
 from .fedadagrad_aggregator import FedAdagradAggregator
 from .fedasync_aggregator import FedAsyncAggregator
+from .fedbuff_aggregator import FedBuffAggregator
 from .fedqueue_aggregator import FedQueueAggregator
 from .fedcompass_aggregator import FedCompassAggregator
 from .iiadmm_aggregator import IIADMMAggregator
@@ -28,6 +29,7 @@ __all__ = [
     "FedYogiAggregator",
     "FedAdagradAggregator",
     "FedAsyncAggregator",
+    "FedBuffAggregator",
     "FedQueueAggregator",
     "FedCompassAggregator",
     "IIADMMAggregator",
